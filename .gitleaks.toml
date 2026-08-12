@@ -1,0 +1,47 @@
+# gitleaks configuration (SR-SC-06).
+#
+# Extends the upstream ruleset rather than replacing it: hand-maintained regex
+# sets go stale, and a secret scanner with a stale ruleset gives false comfort.
+
+title = "ILIP secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "ilip-generic-api-key-assignment"
+description = "Generic API key/token assigned in source or config"
+regex = '''(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*['"][A-Za-z0-9/+_\-]{16,}['"]'''
+tags = ["generic", "ilip"]
+
+[[rules]]
+id = "ilip-postgres-dsn-with-password"
+description = "Postgres DSN containing an inline password"
+regex = '''postgres(ql)?://[^:\s/]+:[^@\s]{6,}@'''
+tags = ["dsn", "ilip"]
+
+[allowlist]
+description = "Paths and patterns that are not credentials"
+paths = [
+    # sha256 dependency hashes are high-entropy by design; their integrity is
+    # enforced by scripts/check_pinned.py instead.
+    '''requirements/.*\.txt$''',
+    '''\.venv/''',
+    '''\.git/''',
+    '''htmlcov/''',
+    '''\.ruff_cache/''',
+    '''\.mypy_cache/''',
+    '''\.pytest_cache/''',
+]
+regexes = [
+    # Documented placeholders. These must never look like real credentials, and
+    # the test suite asserts that .env.example contains no live-shaped value.
+    '''CHANGE_ME''',
+    '''<[A-Z_]+>''',
+]
+
+# NOTE, deliberately not an allowlist entry: the SR-SC-06 test plants a fake AWS
+# key to prove the scanner fires. Allowlisting that value here would disarm the
+# very control the test exists to verify. Instead the test assembles the key from
+# fragments at run time and writes it to a temporary directory, so the literal
+# never appears in the repository and no exception is needed.

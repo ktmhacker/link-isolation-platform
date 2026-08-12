@@ -1,0 +1,162 @@
+# ILIP — Industrial Link-Isolation & Threat-Intelligence Platform
+
+ILIP intercepts suspicious link clicks on managed endpoints, detonates the URL in
+an isolated hardened sandbox, analyses the resulting behaviour, and returns a
+verdict with a safe preview. Links judged malicious are published as IOCs for the
+organisation's existing SIEM, EDR and firewalls to enforce.
+
+**ILIP does not block traffic itself.** It decides and it publishes; enforcement
+stays with the controls that already own it. See `SPEC.md` §1.2 for the full
+non-goals list.
+
+- `SPEC.md` — architecture, threat model, abuse cases, and the numbered `SR-*`
+  security requirements. It is the source of truth; code cites it.
+- `MILESTONES.md` — the build plan. Milestones ship in order, each independently
+  testable, each gated on CI-green.
+
+---
+
+## Status
+
+**Milestone 1 — Foundations & security rails.** What exists today:
+
+| Delivered | Where |
+|---|---|
+| Config loader where every secret is optional | `src/ilip/core/config.py` |
+| Structured logging with trace IDs and a secret scrubber | `src/ilip/core/logging.py`, `src/ilip/core/trace.py` |
+| Health / readiness / version endpoints | `src/ilip/api/routes/health.py` |
+| Compose skeleton: Postgres, Redis, MinIO, API | `deploy/compose/docker-compose.yml` |
+| Hash-pinned dependencies + supply-chain gates | `requirements/`, `scripts/` |
+| CI: lint, types, tests, secret scan, SBOM, image scan, integration | `.github/workflows/ci.yml` |
+
+There is **no submission endpoint yet**. Intake arrives in M3 together with
+authentication — a placeholder route would be an unauthenticated submission
+endpoint for as long as it existed, and `tests/unit/test_api_health.py` asserts
+that no such route is present.
+
+Known gaps are listed at the bottom of this file rather than left implicit.
+
+---
+
+## Quick start
+
+```bash
+make install          # venv + hash-verified dependencies
+make test             # the fast gate: lint, types, unit+security, secrets, pins
+make dev-env          # generate .env with randomised local credentials
+make compose-up       # bring the Stage-1 stack up
+curl -s localhost:8000/readyz | jq
+make test-integration # Compose-backed end-to-end + hardening assertions
+```
+
+`make help` lists every target.
+
+Running the API directly, with no configuration at all:
+
+```bash
+.venv/bin/uvicorn --factory ilip.api.app:create_app
+```
+
+This is not a demo shortcut — booting with an empty secret store is a
+requirement (`SPEC.md` §9), and CI asserts it against a real process.
+
+---
+
+## The empty secret store
+
+Every external credential is optional. With none configured, the platform boots,
+serves traffic, and reports precisely what it lost:
+
+```
+{"event": "capability_degraded", "capability": "intel.virustotal",
+ "missing": ["virustotal_api_key"],
+ "behaviour": "VirusTotal reputation signal omitted; verdict weights are
+               renormalised over the remaining sources and a confidence ceiling
+               is applied.",
+ "spec_ref": "SR-TI-01, SR-VE-05"}
+```
+
+Three consequences, all deliberate:
+
+- **Absence degrades, it never crashes.** `_enforce_production_safety` in
+  `config.py` refuses *insecure* settings (`ILIP_DEBUG=true` in production) and
+  never refuses *absent* ones.
+- **Degradation is visible.** It is logged at startup, counted on `/readyz`, and
+  from M7 stamped onto the verdict as a degraded source with a confidence
+  ceiling. A missing feed must never look like a clean result.
+- **`/readyz` reports a count, not an inventory.** The endpoint is
+  unauthenticated; "which intel providers are switched off" is attacker-useful,
+  so the names stay in the log where they belong.
+
+An empty string counts as absent. Secrets managers routinely inject `""` for a
+key they do not hold, and a half-enabled connector fails at analysis time
+instead of degrading honestly at startup.
+
+Configuration reference: `.env.example`. It contains no values and must never
+contain any; `make dev-env` generates the real `.env`, which is gitignored.
+
+---
+
+## Testing
+
+Two loops, because they have different costs:
+
+```
+make test              no Docker, seconds     — the pre-commit gate
+make test-integration  Docker, minutes        — asserts the deployment itself
+```
+
+Tests are written alongside the code they cover, and the security tests are named
+for the requirement they enforce:
+
+| Test | Proves |
+|---|---|
+| `tests/security/test_sr_sc_01_dependency_pinning.py` | CI blocks an unpinned dependency |
+| `tests/security/test_sr_sc_06_secret_scanning.py` | CI blocks a planted secret |
+| `tests/security/test_sr_sc_02_image_pinning.py` | No floating base-image tags |
+| `tests/security/test_no_secrets_in_repo.py` | No credential can become a committed default |
+
+Every gate is tested in both directions. Asserting that the repository is clean
+proves only that it is clean today; each control is also given something it must
+reject. A gate that never fires is not a gate — so the secret-scan test plants a
+credential (assembled from fragments at runtime, into a temp directory, so the
+literal never enters the repository) and requires a non-zero exit.
+
+Install the pre-commit hook with `make hooks` (requires `git init` first).
+
+---
+
+## Supply chain
+
+| Control | Mechanism | Requirement |
+|---|---|---|
+| Dependency pinning | `pip-compile --generate-hashes`, installed with `--require-hashes` | SR-SC-01 |
+| Base-image pinning | `scripts/check_images.py` rejects floating tags | SR-SC-02 |
+| SBOM | Syft, per image, in CI | SR-SC-03 |
+| Vulnerability scanning | Trivy (blocking, fixable HIGH/CRITICAL) + Grype (advisory) | SR-SC-04 |
+| Secret scanning | gitleaks, with detect-secrets as the always-available fallback | SR-SC-06 |
+
+`scripts/secret_scan.sh` exits `2` — a hard failure — when no engine is
+available, rather than passing. A control that disappears along with its tool is
+worse than no control, because it still reports success.
+
+---
+
+## Known gaps (M1)
+
+Recorded here rather than discovered later:
+
+1. **Base images are pinned to exact version tags, not digests.** Tags are
+   mutable. Resolving digests requires registry access, which the build host
+   currently lacks, and fabricating them would be worse than the gap. Remediation
+   is written and waiting: `make pin-images` resolves them, and
+   `scripts/check_images.py --require-digest` enforces the target state. The
+   `xfail` in `test_sr_sc_02_image_pinning.py` flips to a pass at that point.
+2. **GitHub Actions are pinned to release tags, not commit SHAs** — same cause,
+   same remediation, noted at the top of `.github/workflows/ci.yml`.
+3. **`make test-integration` needs Docker access.** If the daemon is
+   unreachable, `sudo usermod -aG docker "$(id -un)" && newgrp docker`.
+4. **Fixture test-sites** (fake login page, redirect chain, auto-download,
+   clickjacking overlay) are not built yet. They land in M4/M6, with the
+   detonation worker that consumes them — building them now would leave
+   unexercised services in the Compose file.

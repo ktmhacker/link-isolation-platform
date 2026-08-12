@@ -1,0 +1,24 @@
+# ILIP development and CI dependencies.
+#
+# Compiled into dev.txt with hashes. Never installed into a runtime image.
+
+-c base.txt
+
+pytest
+pytest-asyncio
+pytest-cov
+ruff
+mypy
+pip-tools
+
+# starlette.testclient requires httpx2; with httpx alone it emits a deprecation
+# warning, and pytest is configured to treat warnings as errors. Test-only —
+# the runtime image installs base.txt, which pins httpx for the readiness probe
+# and outbound clients.
+httpx2
+
+# Secret scanning. gitleaks is the primary engine (see scripts/secret_scan.sh),
+# but it is a Go binary that is not always present on a developer machine or in
+# an air-gapped build environment. detect-secrets is pip-installable, so the
+# SR-SC-06 control is *always* runnable rather than conditionally skipped.
+detect-secrets

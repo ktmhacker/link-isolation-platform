@@ -1,0 +1,60 @@
+You are helping me build a substantial, security-critical project over many sessions. Do not build it all at once. Work spec-first, in ordered milestones, stopping for my review between each. Correctness and security matter far more than speed — a slow, perfect build is the goal.
+
+Working principles — follow these the entire way:
+
+Spec before code. Produce and refine the design document before implementing anything.
+Build in numbered milestones, in order. Complete, test, and let me review one before starting the next. Never jump ahead or scaffold future milestones early.
+Security is the first requirement, not an afterthought. This tool deliberately runs hostile code, so a compromise of the tool itself is total failure. Design under an assume-breach model: a full compromise of the most-exposed component (the detonation sandbox) must gain an attacker nothing valuable — no secrets, no cluster access, no other users' data, no write path to the blocklist, no route to production.
+Test each milestone before moving on. No milestone is "done" without passing tests.
+Never hardcode secrets. Every external key is optional with graceful degradation when absent. The detonation environment holds zero secrets.
+Be honest about limitations and trade-offs in the docs; never overclaim.
+When a design decision has a real trade-off, evaluate the options and justify your choice in the spec rather than silently assuming one.
+
+The project — Industrial Link-Isolation & Threat-Intelligence Platform:
+
+Intercept suspicious link clicks on enterprise Windows endpoints → detonate the URL in an isolated, hardened sandbox so the user's own device never touches it → analyze the site's behavior → produce a verdict plus a safe preview → publish the malicious links as indicators (IOCs) that the organization's existing SIEM/EDR/firewall pulls in to block org-wide. The app detects and reports; existing enterprise tools enforce the blocking. Industrial/enterprise-first, with a lightweight single-user analyst mode as the demo and test surface.
+
+Core components:
+
+Thin Windows endpoint interceptor plus a cross-browser extension — captures the click, forwards the URL. Heavy analysis is always centralized, never on the endpoint.
+Centralized ephemeral detonation sandbox (headless browser via Playwright) — hardened, destroyed after every run, clean profile each time.
+Behavioral analysis: redirect chain, final destination, suspicious scripts, auto-downloads, credential-harvesting, clickjacking, adware/pop-under behavior — mapped to MITRE ATT&CK and OWASP.
+Threat-intel lookups (VirusTotal, Google Safe Browsing, PhishTank, urlscan) with graceful fallback when keys are absent.
+Verdict engine: ensemble of static + behavioral + reputation signals → label + confidence + evidence list.
+Safe preview: screenshot and sanitized, inert DOM — never a live render.
+Optional LLM evidence-explanation layer with graceful fallback when no API key is set.
+
+SIEM/SOC feed: malicious links published as confidence-scored, expiring IOCs via STIX/TAXII, CEF/Syslog, and a read-only blocklist API, with an allowlist / manual-review gate before anything becomes auto-block-eligible.
+
+Identity & attribution: human logins with SSO/OIDC; scoped, revocable, read-only API tokens for machine consumers (SIEM/EDR) — people get logins, machines get tokens. RBAC roles (user / analyst / admin / integration) with per-identity data isolation. Every event stamped with a durable machine/device ID and user identity and logon-session and timestamp, normalized to ECS/OCSF, so the SIEM correlates user-based and host-based threats independently even when people change seats. Machine identity is durable (device/enrollment ID or machine SID, with hardware UUID / asset-tag as fallback attributes); the user↔machine mapping is the changing part. Include a device-usage timeline (which users used which machine, when) for forensics and anomaly detection.
+
+Security posture to implement throughout (assume-breach):
+
+Hardened detonation: dropped Linux capabilities, read-only root filesystem, non-root/non-privileged, seccomp, no privilege escalation, no service-account token mounted. Hardening must degrade gracefully: a fully locked-down standard container is the always-available baseline; use gVisor/stronger runtime isolation where the environment supports it, but never depend on its presence.
+SSRF defense: validate URLs after DNS resolution (block private/loopback/link-local/cloud-metadata ranges), re-check on every redirect (DNS-rebinding defense), backed at the network layer so the sandbox cannot reach the control plane, database, metadata service, or other workloads — only its controlled egress.
+Egress isolation: all target-facing traffic exits a controlled gateway; the user's real IP, device, cookies, and fingerprint are never exposed; DNS resolved through the isolated egress.
+Feed integrity: read-only scoped tokens, audit-logged indicator origins and feed pulls, confidence + expiry + allowlist gate so a false positive can't drive blocking of a legitimate domain.
+Secrets in a secrets manager, never in images or git; secret-scanning in CI; detonation holds zero secrets.
+Artifact-poisoning defense: no live DOM rendering, strict CSP, artifacts served from a separate origin, opaque IDs, no unescaped attacker-controlled data in the UI.
+Abuse/DoS controls: auth on submission, per-user rate limits, global concurrency caps, download-size/redirect/page-count caps, hard timeout on every detonation.
+Supply-chain: pinned dependencies with hashes, image scanning, signed images, SBOM.
+Runtime monitoring: eBPF/Falco alerts on unexpected syscalls/process spawns in detonation; anomaly detection on submission patterns and user-machine associations; a trace ID per event from intake to verdict.
+
+Deployment — staged, not all at once:
+
+Stage 1: Docker Compose. Build and fully prove the entire platform here — detonation, isolation, analysis, feed, identity, attribution. This is where the core work and all the security logic live, and it must be independently demoable. Do not let orchestration block the core.
+Stage 2: Kubernetes. Only after Stage 1 works, lift the same containers to K8s as a distinct later milestone for the scale/enterprise story: Helm chart with local and enterprise profiles, queue-depth autoscaling (KEDA), isolated node pool for detonation, NetworkPolicies enforcing the SSRF/egress boundary, gVisor-where-available. Stateless API scales separately from bursty detonation workers; Postgres for state; object storage (MinIO/S3) for artifacts; Redis/queue between intake and detonation.
+Evaluate and justify in the spec: per-detonation isolated jobs vs. a warm worker pool that creates a fresh ephemeral browser context per detonation — weigh isolation strength against latency/cold-start/scheduler cost, and pick with reasoning rather than assuming.
+Self-hosted / air-gapped profile for OT-segmented networks (no external dependency beyond optional intel feeds). Endpoint interceptors distributable via Intune/GPO/SCCM.
+
+Stack preference: Python + FastAPI backend, Playwright for detonation, Redis queue, Postgres, object storage (MinIO/S3), a small dashboard, a cross-browser extension, Docker + (later) Kubernetes + Helm. Propose alternatives with reasoning if something fits better.
+
+Honestly-stated known limitations (keep these in the docs, don't hide them): datacenter egress IPs can be fingerprinted by cloaking sites — the user is never exposed, but evasion is possible; supply-chain risk is mitigated, never fully solved; runtime detection is a backstop, not prevention; open/public deployment is an abuse magnet, which is why it's enterprise-first and any public demo must be gated.
+
+What I want you to do now — first step only:
+
+Produce a complete SPEC.md: architecture, components, end-to-end data flow, a threat-model section (STRIDE-style — what each component trusts, what an attacker controls, mitigations), an abuse/misuse-case list, the security posture written as concrete implementable requirements tied to specific components, the deployment staging above, and the two trade-off evaluations (gVisor graceful-degradation, jobs-vs-worker-pool) with justified decisions.
+Present a numbered build-milestone plan, ordered so security foundations come first, Stage-1/Compose delivers a working system before any Kubernetes work, and every milestone is independently testable. Briefly justify the ordering.
+Then stop and wait for my review. Do not begin implementation until I approve the spec and tell you which milestone to start.
+
+After I approve, we build one milestone at a time: you implement it, write tests, show me, I review, and only then move to the next. Ask clarifying questions whenever a decision is ambiguous rather than assuming.

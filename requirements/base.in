@@ -1,0 +1,19 @@
+# ILIP runtime dependencies — Milestone 1 (foundations only).
+#
+# SR-SC-01: this file is the source of truth; base.txt is generated with
+# `make deps` (pip-compile --generate-hashes) and is the only thing installed.
+# Never `pip install` into a runtime image without --require-hashes.
+#
+# Milestone discipline: no dependency lands here before the milestone that
+# needs it. Playwright, SQLAlchemy, STIX libraries etc. are deliberately absent.
+
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+structlog
+
+# Readiness probes for the Compose skeleton (M1 health checks).
+asyncpg          # Postgres liveness
+redis            # Redis liveness
+httpx            # MinIO/S3 liveness over its HTTP health endpoint

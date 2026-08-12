@@ -1,0 +1,261 @@
+# ILIP continuous integration.
+#
+# CI-green is the definition of milestone-done (SPEC.md §13).
+#
+# The pipeline is ordered cheapest-first so a broken build fails in seconds, but
+# the *security* gates are not last-and-optional: `secret-scan` and `supply-chain`
+# run in parallel with the code jobs and every one of them is required. A gate
+# that only runs on some branches, or that is allowed to fail, is not a gate.
+#
+# KNOWN GAP (M1): third-party actions below are pinned to release tags, not to
+# commit SHAs. Tags are mutable, so a compromised action repository could
+# re-point one. Remediation is tracked with the image-digest gap in
+# deploy/images/api.Dockerfile: resolve each `uses:` to its SHA once the build
+# host has registry/GitHub API access, then enable the `check-action-pinning`
+# step below permanently. See SR-SC-02.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Never let a failed pip resolution silently fall back to an unpinned index.
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Static analysis and unit/security tests. No Docker, no network.
+  # ---------------------------------------------------------------------------
+  quality:
+    name: lint / types / tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+
+      # SR-SC-01: hash-verified installs. --require-hashes makes pip refuse the
+      # whole install if any artefact's digest does not match the lockfile.
+      - name: Install dependencies (hash-verified)
+        run: |
+          python -m pip install --require-hashes -r requirements/base.txt
+          python -m pip install --require-hashes -r requirements/dev.txt
+          python -m pip install --no-deps -e .
+
+      - name: Verify dependency pinning (SR-SC-01)
+        run: python scripts/check_pinned.py requirements/base.txt requirements/dev.txt
+
+      - name: Verify base-image pinning (SR-SC-02)
+        run: python scripts/check_images.py
+
+      - name: Lint
+        run: |
+          ruff check src tests scripts
+          ruff format --check src tests scripts
+
+      - name: Types
+        run: mypy
+
+      - name: Unit and security tests
+        run: pytest -m "not integration" --cov --cov-report=term-missing --cov-report=xml
+
+      - name: Application boots with an empty secret store
+        # The M1 done-when, asserted against a real process rather than a test
+        # client: no ILIP_* variable is set, no .env exists in the runner.
+        run: |
+          set -euo pipefail
+          uvicorn --factory ilip.api.app:create_app --host 127.0.0.1 --port 8000 &
+          server_pid=$!
+          trap 'kill "${server_pid}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:8000/healthz | tee /dev/stderr | grep -q '"status":"alive"'
+          # Readiness must be 200/degraded with nothing configured, not 503.
+          code=$(curl -s -o /tmp/readyz.json -w '%{http_code}' http://127.0.0.1:8000/readyz)
+          cat /tmp/readyz.json
+          test "${code}" = "200"
+          grep -q '"status":"degraded"' /tmp/readyz.json
+
+  # ---------------------------------------------------------------------------
+  # SR-SC-06. Separate job so it runs even when the code jobs fail early — a
+  # leaked credential must be reported on every push, not only on green ones.
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: secret scan (SR-SC-06)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: a secret that was committed and later removed is still
+          # a leaked secret. The working-tree scan alone would not see it.
+          fetch-depth: 0
+
+      - name: gitleaks — working tree and full history
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITLEAKS_CONFIG: .gitleaks.toml
+          # No licence key is configured. If the action requires one for this
+          # repository type it will fail loudly here rather than pass silently —
+          # which is the correct failure mode for a security gate.
+
+      - name: Prove the gate actually fires
+        # A scanner that reports "clean" because it is misconfigured is worse
+        # than no scanner. Plant a known-detectable credential in a scratch
+        # directory and require a non-zero exit.
+        run: |
+          set -uo pipefail
+          scratch="$(mktemp -d)"
+          # Assembled at runtime so the literal never exists in the repository.
+          printf 'aws_access_key_id = "%s%s"\n' 'AKIAIOSFODNN7' 'EXAMPLE' \
+            > "${scratch}/planted.cfg"
+          ./scripts/secret_scan.sh "${scratch}" && status=0 || status=$?
+          rm -rf "${scratch}"
+          if [ "${status}" -ne 1 ]; then
+            echo "SR-SC-06 SELF-TEST FAILED: planted secret was not detected (exit ${status})"
+            exit 1
+          fi
+          echo "SR-SC-06 self-test passed: planted secret detected"
+
+  # ---------------------------------------------------------------------------
+  # SBOM + vulnerability scanning of the image we actually ship.
+  # ---------------------------------------------------------------------------
+  supply-chain:
+    name: SBOM / image scan (SR-SC-03, SR-SC-04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the API image
+        run: docker build -f deploy/images/api.Dockerfile -t ilip-api:ci .
+
+      - name: SBOM (SR-SC-03)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ilip-api:ci
+          format: spdx-json
+          output-file: sbom-api.spdx.json
+          upload-artifact: false
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-api
+          path: sbom-api.spdx.json
+
+      - name: Vulnerability scan — Trivy (SR-SC-04)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ilip-api:ci
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          # Fail the build on fixable HIGH/CRITICAL findings. Unfixable ones are
+          # reported but do not block: there is nothing to upgrade to, and a gate
+          # that cannot be satisfied gets disabled by whoever is on call.
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+      - name: Vulnerability scan — Grype (second opinion)
+        # Two scanners with different vulnerability databases disagree often
+        # enough to be worth the minute it costs. Advisory only.
+        continue-on-error: true
+        uses: anchore/scan-action@v5
+        with:
+          image: ilip-api:ci
+          severity-cutoff: high
+          fail-build: false
+
+  # ---------------------------------------------------------------------------
+  # Compose-backed end-to-end tests. Runs only after the fast gates are green.
+  # ---------------------------------------------------------------------------
+  integration:
+    name: integration (Compose)
+    needs: [quality, secret-scan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+
+      - name: Install dependencies (hash-verified)
+        run: |
+          python -m pip install --require-hashes -r requirements/base.txt
+          python -m pip install --require-hashes -r requirements/dev.txt
+          python -m pip install --no-deps -e .
+
+      - name: Generate ephemeral local credentials
+        # Randomised per run and never persisted. No CI secret is required to
+        # run the integration suite — that is the point of the design.
+        run: |
+          python scripts/gen_dev_env.py > .env
+          chmod 600 .env
+
+      - name: Bring the Stage-1 stack up
+        run: docker compose -f deploy/compose/docker-compose.yml --env-file .env up -d --build --wait
+
+      - name: Integration tests
+        run: pytest -m integration -v
+
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose/docker-compose.yml --env-file .env logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: |
+          docker compose -f deploy/compose/docker-compose.yml --env-file .env down -v --remove-orphans
+          rm -f .env
+
+  # ---------------------------------------------------------------------------
+  # A single required status check for branch protection.
+  # ---------------------------------------------------------------------------
+  ci-green:
+    name: CI green
+    if: always()
+    needs: [quality, secret-scan, supply-chain, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every gate to have passed
+        run: |
+          results='${{ join(needs.*.result, ",") }}'
+          echo "gate results: ${results}"
+          case "${results}" in
+            *failure*|*cancelled*|*skipped*)
+              echo "CI is not green — a required gate did not pass."
+              exit 1 ;;
+          esac
+          echo "CI green."

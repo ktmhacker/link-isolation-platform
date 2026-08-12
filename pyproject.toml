@@ -1,0 +1,116 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ilip"
+version = "0.1.0"
+description = "Industrial Link-Isolation & Threat-Intelligence Platform"
+requires-python = ">=3.12"
+# Runtime dependencies are NOT declared here. They live in requirements/base.txt,
+# hash-pinned (SR-SC-01). Declaring loose ranges here as well would create a
+# second, unpinned source of truth.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+# ---------------------------------------------------------------------------
+# ruff — lint + format
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 96
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",      # pycodestyle
+    "F",           # pyflakes
+    "I",           # import sorting
+    "B",           # bugbear
+    "C4",          # comprehensions
+    "UP",          # pyupgrade
+    "S",           # flake8-bandit (security)
+    "A",           # builtin shadowing
+    "RUF",         # ruff-specific
+    "ASYNC",       # async correctness
+    "T20",         # no print() in library code
+    "PTH",         # pathlib over os.path
+    "SIM",         # simplify
+]
+ignore = [
+    "S101",   # assert: used deliberately in tests and as internal invariants
+    "E501",   # line length is enforced by the formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests deliberately construct fake credentials and poke at private internals.
+"tests/**" = ["S105", "S106", "S108", "S603", "S607", "SLF001"]
+# The supply-chain scripts are CLIs; printing is their output channel.
+"scripts/**" = ["T20"]
+
+[tool.ruff.lint.isort]
+# `scripts` holds the supply-chain gates, which are imported by their tests.
+known-first-party = ["ilip", "tests", "scripts"]
+
+[tool.ruff.lint.flake8-bandit]
+check-typed-exception = true
+
+[tool.ruff.format]
+quote-style = "double"
+
+# ---------------------------------------------------------------------------
+# mypy
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests", "scripts"]
+mypy_path = "src"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+no_implicit_reexport = true
+show_error_codes = true
+# Third-party packages without bundled stubs.
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "redis.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+# Test bodies are allowed to be loose about return annotations.
+disallow_untyped_defs = false
+
+# ---------------------------------------------------------------------------
+# pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# "." makes `tests.conftest` and `scripts.check_pinned` importable: the
+# supply-chain gates are tested code, not unversioned glue.
+pythonpath = ["src", "."]
+asyncio_mode = "auto"
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+markers = [
+    "integration: requires Docker Compose (run via 'make test-integration')",
+    "security: asserts a numbered SR-* control from SPEC.md §9",
+]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["src/ilip"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

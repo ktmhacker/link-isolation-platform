@@ -1,0 +1,354 @@
+"""Configuration for ILIP.
+
+Two rules govern this module, both from SPEC.md §2.5 and §9:
+
+1. **Every secret is optional.** The platform MUST boot and serve health checks
+   with a completely empty secret store. Nothing here may raise because a
+   credential is absent.
+2. **Degradation is explicit, never silent.** Anything unavailable because a
+   credential is missing is reported through :meth:`Settings.capabilities`,
+   logged at startup, and (from M7) stamped onto the verdict as a degraded
+   source.
+
+Secrets are typed ``SecretStr`` so that ``repr()``, ``str()`` and
+``model_dump(mode="json")`` mask them by default (SR-OBS-05). The concrete
+values are exposed in exactly one place — :meth:`Settings.secret_values` — which
+feeds the log scrubber so an accidentally interpolated secret is redacted rather
+than logged.
+"""
+
+from __future__ import annotations
+
+import enum
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+__all__ = [
+    "OPTIONAL_FEATURES",
+    "CapabilityStatus",
+    "Environment",
+    "LogFormat",
+    "OptionalFeature",
+    "Settings",
+    "get_settings",
+]
+
+#: Values shorter than this are not used for value-based log redaction; short
+#: strings ("dev", "1234") would redact unrelated log content.
+MIN_REDACTABLE_SECRET_LENGTH = 8
+
+
+class Environment(enum.StrEnum):
+    """Deployment environment. Controls security defaults, never features."""
+
+    dev = "dev"
+    test = "test"
+    staging = "staging"
+    production = "production"
+
+    @property
+    def is_production_like(self) -> bool:
+        return self in (Environment.staging, Environment.production)
+
+
+class LogFormat(enum.StrEnum):
+    json = "json"
+    console = "console"
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalFeature:
+    """A capability that exists only when its credentials are configured.
+
+    ``degraded_behaviour`` is the honest, user-facing sentence describing what
+    the platform does *instead*. It is surfaced in the startup report and,
+    later, on the verdict.
+    """
+
+    name: str
+    requires: tuple[str, ...]
+    degraded_behaviour: str
+    spec_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityStatus:
+    name: str
+    enabled: bool
+    missing: tuple[str, ...]
+    degraded_behaviour: str
+    spec_ref: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "enabled": self.enabled,
+            "missing": list(self.missing),
+            "degraded_behaviour": self.degraded_behaviour,
+            "spec_ref": self.spec_ref,
+        }
+
+
+#: The registry of optional, credential-gated capabilities.
+#:
+#: Milestone discipline: an entry here describes *configuration*, not an
+#: implementation. The connectors themselves arrive in M7 (intel), M9 (LLM) and
+#: M2 (OIDC). Declaring them now is what lets M1 prove the "boots with an empty
+#: secret store, and says what it lost" property end to end.
+OPTIONAL_FEATURES: tuple[OptionalFeature, ...] = (
+    OptionalFeature(
+        name="intel.virustotal",
+        requires=("virustotal_api_key",),
+        degraded_behaviour=(
+            "VirusTotal reputation signal omitted; verdict weights are "
+            "renormalised over the remaining sources and a confidence ceiling "
+            "is applied."
+        ),
+        spec_ref="SR-TI-01, SR-VE-05",
+    ),
+    OptionalFeature(
+        name="intel.google_safe_browsing",
+        requires=("google_safe_browsing_api_key",),
+        degraded_behaviour=(
+            "Google Safe Browsing reputation signal omitted; verdict weights "
+            "renormalised and confidence ceiling applied."
+        ),
+        spec_ref="SR-TI-01, SR-VE-05",
+    ),
+    OptionalFeature(
+        name="intel.phishtank",
+        requires=("phishtank_api_key",),
+        degraded_behaviour="PhishTank corroboration omitted from the reputation family.",
+        spec_ref="SR-TI-01",
+    ),
+    OptionalFeature(
+        name="intel.urlscan",
+        requires=("urlscan_api_key",),
+        degraded_behaviour="urlscan.io corroboration omitted from the reputation family.",
+        spec_ref="SR-TI-01",
+    ),
+    OptionalFeature(
+        name="llm.explanation",
+        requires=("llm_api_key",),
+        degraded_behaviour=(
+            "Narrative explanations disabled. The deterministic evidence list is "
+            "unaffected — the LLM never influences label or confidence."
+        ),
+        spec_ref="SR-LLM-01",
+    ),
+    OptionalFeature(
+        name="identity.oidc",
+        requires=("oidc_issuer", "oidc_client_id", "oidc_client_secret"),
+        degraded_behaviour=(
+            "Enterprise SSO disabled; only single-analyst local authentication "
+            "is available. Not an enterprise posture."
+        ),
+        spec_ref="SR-ID-01",
+    ),
+)
+
+
+class Settings(BaseSettings):
+    """Runtime configuration.
+
+    Every field either has a safe default or is ``None``. Constructing this with
+    an empty environment MUST succeed — that property is asserted by
+    ``tests/unit/test_config.py::TestEmptySecretStore``.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="ILIP_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        # Unknown ILIP_* variables are an error: a typo in a security-relevant
+        # setting must not silently fall back to the default.
+        extra="forbid",
+        case_sensitive=False,
+        validate_default=True,
+    )
+
+    # ---- Identity of this process -------------------------------------------------
+    environment: Environment = Environment.dev
+    service_name: str = "ilip-api"
+
+    # ---- Logging ------------------------------------------------------------------
+    log_level: str = "INFO"
+    #: ``None`` resolves to console in dev, JSON everywhere else.
+    log_format: LogFormat | None = None
+    debug: bool = False
+
+    # ---- HTTP ---------------------------------------------------------------------
+    http_host: str = "127.0.0.1"
+    http_port: int = Field(default=8000, ge=1, le=65535)
+
+    #: Header used to propagate the trace ID (SR-OBS-01).
+    trace_header: str = "X-Trace-Id"
+    #: Whether to adopt a caller-supplied trace ID.
+    #:
+    #: Defaults to False: on the intake path the caller is an endpoint agent
+    #: relaying an attacker-influenced click, so an inbound header is
+    #: attacker-controllable and would allow log-correlation poisoning. M3
+    #: enables it for authenticated callers, still subject to strict format
+    #: validation.
+    trust_inbound_trace_header: bool = False
+
+    # ---- Infrastructure (optional: absence means "not ready", never "crash") -------
+    postgres_dsn: SecretStr | None = None
+    redis_url: SecretStr | None = None
+    objectstore_endpoint: str | None = None
+    objectstore_access_key: SecretStr | None = None
+    objectstore_secret_key: SecretStr | None = None
+
+    #: Per-dependency readiness probe budget. Readiness must never hang.
+    readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
+
+    # ---- Optional external credentials (see OPTIONAL_FEATURES) --------------------
+    virustotal_api_key: SecretStr | None = None
+    google_safe_browsing_api_key: SecretStr | None = None
+    phishtank_api_key: SecretStr | None = None
+    urlscan_api_key: SecretStr | None = None
+
+    llm_api_key: SecretStr | None = None
+    llm_model: str | None = None
+
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: SecretStr | None = None
+
+    # ---- Validation ---------------------------------------------------------------
+
+    @model_validator(mode="after")
+    def _enforce_production_safety(self) -> Settings:
+        """Reject configurations that are unsafe in production-like environments.
+
+        This is deliberately narrow. It refuses *insecure* settings; it never
+        refuses *absent* credentials, because refusing those would break the
+        "boots with an empty secret store" requirement.
+        """
+        if not self.environment.is_production_like:
+            return self
+
+        problems: list[str] = []
+        if self.debug:
+            problems.append("ILIP_DEBUG must be false outside dev/test")
+        if self.log_format is LogFormat.console:
+            problems.append("ILIP_LOG_FORMAT must be 'json' outside dev/test")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    # ---- Derived views ------------------------------------------------------------
+
+    @property
+    def resolved_log_format(self) -> LogFormat:
+        if self.log_format is not None:
+            return self.log_format
+        return LogFormat.console if self.environment is Environment.dev else LogFormat.json
+
+    def capabilities(self) -> tuple[CapabilityStatus, ...]:
+        """Report every optional capability and why it is or is not available."""
+        statuses: list[CapabilityStatus] = []
+        for feature in OPTIONAL_FEATURES:
+            missing = tuple(
+                field for field in feature.requires if _is_absent(getattr(self, field, None))
+            )
+            statuses.append(
+                CapabilityStatus(
+                    name=feature.name,
+                    enabled=not missing,
+                    missing=missing,
+                    degraded_behaviour=feature.degraded_behaviour,
+                    spec_ref=feature.spec_ref,
+                )
+            )
+        return tuple(statuses)
+
+    def degraded_capabilities(self) -> tuple[CapabilityStatus, ...]:
+        return tuple(c for c in self.capabilities() if not c.enabled)
+
+    def secret_values(self) -> frozenset[str]:
+        """Concrete secret values, for the log scrubber only (SR-OBS-05).
+
+        This is the single place secrets are unwrapped. Anything long enough to
+        be distinctive is registered so that a stray f-string cannot leak it.
+        """
+        values: set[str] = set()
+        for name, value in self:
+            if isinstance(value, SecretStr):
+                raw = value.get_secret_value()
+                if len(raw) >= MIN_REDACTABLE_SECRET_LENGTH:
+                    values.add(raw)
+                    # DSNs embed a password; register that component too.
+                    embedded = _embedded_password(raw)
+                    if embedded and len(embedded) >= MIN_REDACTABLE_SECRET_LENGTH:
+                        values.add(embedded)
+            del name
+        return frozenset(values)
+
+    def __str__(self) -> str:  # pragma: no cover - trivial
+        return (
+            f"Settings(environment={self.environment.value}, "
+            f"service={self.service_name}, "
+            f"degraded={len(self.degraded_capabilities())})"
+        )
+
+
+def _is_absent(value: object) -> bool:
+    """True when a setting counts as "not configured".
+
+    An empty string is treated as absent: injecting ``ILIP_VIRUSTOTAL_API_KEY=""``
+    from a secrets manager that has no value for the key is common, and must
+    degrade rather than half-enable a feature.
+    """
+    if value is None:
+        return True
+    if isinstance(value, SecretStr):
+        return not value.get_secret_value().strip()
+    if isinstance(value, str):
+        return not value.strip()
+    return False
+
+
+def _embedded_password(dsn: str) -> str | None:
+    """Extract the password from the userinfo component of a URL-style DSN."""
+    if "://" not in dsn or "@" not in dsn:
+        return None
+    try:
+        _, rest = dsn.split("://", 1)
+        userinfo, _ = rest.rsplit("@", 1)
+    except ValueError:  # pragma: no cover - defensive
+        return None
+    if ":" not in userinfo:
+        return None
+    return userinfo.split(":", 1)[1] or None
+
+
+def _secrets_dir() -> Path | None:
+    """Directory-backed secrets (Docker/K8s secret mounts, external-secrets).
+
+    Files-on-disk are preferred over environment variables for real deployments:
+    they are not inherited by child processes and do not appear in ``/proc/*/environ``.
+    """
+    raw = os.environ.get("ILIP_SECRETS_DIR")
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_dir() else None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Process-wide settings singleton.
+
+    Tests call ``get_settings.cache_clear()`` after mutating the environment.
+    """
+    directory = _secrets_dir()
+    if directory is not None:
+        return Settings(_secrets_dir=directory)  # type: ignore[call-arg]
+    return Settings()
