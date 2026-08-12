@@ -1,0 +1,43 @@
+# Acknowledged findings in git *history* (SR-SC-06).
+#
+# CI scans the full history (fetch-depth: 0), so it sees every commit as it was
+# written, not as the tree stands today. These eight findings all live in one
+# superseded commit -- 945321c, the initial M1 commit -- in test fixtures that
+# were later annotated with inline `gitleaks:allow` markers. The annotations fix
+# the present; they cannot reach backwards into a commit that is already written.
+#
+# Each entry is pinned to an exact commit + file + rule + line. That is
+# deliberately the narrowest instrument available:
+#
+#   - a `paths` allowlist would blind the scanner to those files forever,
+#     including a real credential pasted into them tomorrow;
+#   - a `commits` allowlist would exempt the whole of 945321c, which is the
+#     entire M1 codebase;
+#   - rewriting the fixtures inside 945321c would mean force-pushing a history
+#     that says something never said, to silence a false positive.
+#
+# A fingerprint stops being valid the moment the line moves, so these cannot
+# silently widen. Every one was triaged by hand and re-verified against the
+# working tree, where the same fixtures now scan clean on their own merit.
+#
+# Adding an entry here is a claim that a human looked at that exact line and
+# found no credential. Do not add one to make a build go green.
+#
+# --- 945321c: DSN fixtures for the log/response scrubber -------------------
+# A postgres DSN carrying a synthetic password, fed to the scrubber precisely so
+# the test can assert it does NOT appear in the output. Described rather than
+# quoted: the first draft of this file pasted the DSN in verbatim and tripped
+# the very rule it was documenting.
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_api_health.py:ilip-postgres-dsn-with-password:65
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_logging.py:ilip-postgres-dsn-with-password:60
+
+# --- 945321c: API-key fixtures for secret masking --------------------------
+# `vt-key-material-1234`, `super-secret-value-9999`, `sk-not-a-real-key-000000`
+# -- values asserted to be absent from repr(), str() and model_dump_json().
+# Their whole purpose is to be leaked-if-broken, so they must look like keys.
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:generic-api-key:58
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:generic-api-key:132
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:ilip-generic-api-key-assignment:58
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:ilip-generic-api-key-assignment:122
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:ilip-generic-api-key-assignment:127
+945321c0441df7d4c7cdb4a98f3503001c1a6827:tests/unit/test_config.py:ilip-generic-api-key-assignment:132

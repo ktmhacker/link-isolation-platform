@@ -7,6 +7,64 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-12 — History purge: the leaked PAT removed from every commit
+
+`git filter-repo --path TXT.txt --invert-paths` over the whole history. The token had been revoked
+already; this closes the residual exposure and unblocks CI, which scans full history and had been
+failing on every push.
+
+- **`ae870ef` no longer exists.** Its entire content was the one-line `TXT.txt` (verified against a
+  pre-purge bundle: 1 file changed, 1 insertion), so removing that path left it empty and filter-repo
+  pruned it. No other change was lost.
+- **The tree is byte-for-byte unchanged.** HEAD's tree hash is `d2a5022…` before and after. Only
+  history differs; no file content was rewritten.
+- Verified three ways: no reachable blob contains the token, `TXT.txt` appears nowhere in any
+  commit, and a full-history gitleaks scan is clean.
+- Backup of the pre-purge history kept at `~/ilip-backup-pre-purge.bundle` (all refs).
+
+Purging the token alone did **not** make the history scan pass. Eight further findings surfaced in
+`945321c`, the initial M1 commit — the same test fixtures triaged in the previous entry, in the
+versions that predate their inline `gitleaks:allow` markers. Annotations fix the present and cannot
+reach backwards. These are pinned in a new `.gitleaksignore` by exact commit + file + rule + line,
+which is the narrowest instrument available: a `paths` allowlist would blind the scanner to those
+files permanently, and a `commits` allowlist would exempt the whole M1 codebase. A fingerprint stops
+matching the moment the line moves, so it cannot silently widen.
+
+Committing that ran the pre-commit gate, which **blocked the commit** on three failures — the
+control working as intended. Two further causes, both fixed here:
+
+- **A 217 MB copy of the old drive_d checkout had been nested inside the repo** as untracked
+  `IND_LINK_CHECK/`, so the working-tree scan was reading a stale duplicate of every test file and
+  reporting 9 findings. It was also one `git add -A` away from being committed — precisely how the
+  PAT got in. Moved to `~/IND_LINK_CHECK_stale_copy_DELETE_ME` rather than deleted, for review.
+- **gitleaks does not detect AWS access key IDs at all.** Recorded as an xfail in the previous
+  commit; once Docker could mount `/tmp`, gitleaks became the engine for the planted-secret tests
+  too and the gap turned into three real failures. Closed with an explicit
+  `ilip-aws-access-key-id` rule rather than by weakening the assertions, and the xfail is now a
+  plain passing test — it survived exactly one commit.
+
+Also fixed: the first draft of `.gitleaksignore` quoted a postgres DSN verbatim in a comment and
+tripped the rule it was documenting. It describes the fixture now instead.
+
+Full-history scan after all steps: **0 findings, exit 0** — the CI `secret-scan` job would pass.
+Fast gate: 166 passed, 1 xfailed (only the SR-SC-02 digest gap remains).
+
+**Created**
+
+- `.gitleaksignore`
+
+**Updated**
+
+- `.gitleaks.toml`
+- `CHANGELOG.md`
+- `tests/security/test_sr_sc_06_secret_scanning.py`
+
+**Deleted**
+
+- *(none in the working tree; `TXT.txt` removed from all history, and commit `ae870ef` pruned)*
+
+---
+
 ## 2026-08-12 — Secret-scan false positives, and a gate testing the wrong engine
 
 The project moved to `~/IND_LINK_CHECK`, off the NTFS drive. Docker can now bind-mount the working

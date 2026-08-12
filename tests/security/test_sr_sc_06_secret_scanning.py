@@ -271,21 +271,17 @@ class TestEnginesAgree:
     a control reporting success for something it did not check.
     """
 
-    @pytest.mark.xfail(
-        reason=(
-            "Known gap, not yet closed: gitleaks v8.30.1 does not flag an AWS "
-            "access key ID — verified against both the AWS documentation example "
-            "key and a freshly randomised one, with and without "
-            "`aws_access_key_id =` context. Only the 40-char secret is caught, and "
-            "only by `generic-api-key`. detect-secrets catches it, which is why "
-            "test_aws_access_key_is_detected passes. Closing this means adding an "
-            "explicit ILIP rule for `AKIA[0-9A-Z]{16}` rather than trusting the "
-            "upstream default. Fabricating a pass by weakening the assertion "
-            "would be worse than the gap."
-        ),
-        strict=False,
-    )
     def test_gitleaks_catches_an_aws_key(self, shareable_dir: Path, repo_root: Path) -> None:
+        """This was an xfail for exactly one commit.
+
+        gitleaks v8.30.1 does not flag an AWS access key ID at all — checked
+        against the AWS documentation example key and randomised ones, with and
+        without `aws_access_key_id =` context. detect-secrets does, so the answer
+        to "is a committed AWS key a leak?" depended on which engine the host
+        happened to run. `.gitleaks.toml` now carries an explicit
+        `ilip-aws-access-key-id` rule, and this asserts it rather than tolerating
+        the gap.
+        """
         (shareable_dir / "credentials").write_text(
             f"[default]\naws_access_key_id = {_AWS_KEY}\n"
             f"aws_secret_access_key = {_AWS_SECRET}\n",
