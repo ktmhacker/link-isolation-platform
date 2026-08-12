@@ -55,7 +55,7 @@ class TestEmptySecretStore:
 
 class TestCapabilityDetection:
     def test_capability_enables_when_its_credential_is_present(self) -> None:
-        settings = make_settings(virustotal_api_key="vt-key-material-1234")
+        settings = make_settings(virustotal_api_key="vt-key-material-1234")  # gitleaks:allow
         by_name = {c.name: c for c in settings.capabilities()}
         assert by_name["intel.virustotal"].enabled is True
         assert by_name["intel.virustotal"].missing == ()
@@ -119,17 +119,17 @@ class TestConfigurationSafety:
 
 class TestSecretHandling:
     def test_repr_does_not_leak_secret_material(self) -> None:
-        settings = make_settings(virustotal_api_key="super-secret-value-9999")
+        settings = make_settings(virustotal_api_key="super-secret-value-9999")  # gitleaks:allow
         assert "super-secret-value-9999" not in repr(settings)
         assert "super-secret-value-9999" not in str(settings)
 
     def test_json_dump_masks_secrets(self) -> None:
-        settings = make_settings(llm_api_key="sk-not-a-real-key-000000")
+        settings = make_settings(llm_api_key="sk-not-a-real-key-000000")  # gitleaks:allow
         dumped = settings.model_dump_json()
         assert "sk-not-a-real-key-000000" not in dumped
 
     def test_secret_values_collects_configured_secrets(self) -> None:
-        settings = make_settings(virustotal_api_key="vt-key-material-1234")
+        settings = make_settings(virustotal_api_key="vt-key-material-1234")  # gitleaks:allow
         assert "vt-key-material-1234" in settings.secret_values()
 
     def test_secret_values_extracts_password_embedded_in_a_dsn(self) -> None:

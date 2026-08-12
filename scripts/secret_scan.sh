@@ -33,7 +33,17 @@ fi
 #   .venv/, .git/       - not our source
 #   requirements/*.txt  - sha256 dependency hashes are high-entropy by design
 #                         and are verified instead by scripts/check_pinned.py
-EXCLUDE_REGEX='(^|/)(\.git|\.venv|node_modules|htmlcov|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__|build|dist)/|^\./requirements/.*\.txt$|(^|/)requirements/.*\.txt$'
+#   .env, .env.*        - see below
+#
+# .env is where `make dev-env` puts real generated local credentials. It is
+# supposed to contain live secrets, and it is gitignored so it cannot be
+# committed. Scanning it means the gate fails for every developer the moment
+# they set up, which is how a control gets switched off for good. What this
+# exclusion rests on is the *ignore rule*, not the filename -- so
+# tests/security/test_sr_sc_06_secret_scanning.py asserts `.env` is gitignored,
+# and .env.example (which is committed) stays in scope and is separately
+# asserted to hold no live-shaped value.
+EXCLUDE_REGEX='(^|/)(\.git|\.venv|node_modules|htmlcov|\.pytest_cache|\.mypy_cache|\.ruff_cache|__pycache__|build|dist)/|^\./requirements/.*\.txt$|(^|/)requirements/.*\.txt$|(^|/)\.env$|(^|/)\.env\.(?!example)[^/]*$'
 
 log() { printf '[secret-scan] %s\n' "$*" >&2; }
 
@@ -44,17 +54,36 @@ log() { printf '[secret-scan] %s\n' "$*" >&2; }
 # committed and then removed is still a leaked secret.
 run_gitleaks_native() {
   log "engine: gitleaks (native)"
+  local rc=0
   gitleaks detect \
     --source "${TARGET}" \
     --config "${CONFIG}" \
     --no-git \
     --redact \
     --no-banner \
-    --exit-code 1
+    --exit-code 1 || rc=$?
+
+  # Same contract as the docker path: only 0 and 1 are verdicts.
+  if [ "${rc}" -gt 1 ]; then
+    log "gitleaks could not run (exit ${rc}); falling through"
+    return 2
+  fi
+  return "${rc}"
 }
 
+# Returns 0 (clean) or 1 (findings) when the scan actually ran, and 2 when the
+# engine could not run at all.
+#
+# The distinction is load-bearing. `docker info` succeeding only proves a daemon
+# is reachable -- it does not prove this daemon can bind-mount this path. Docker
+# Desktop refuses mounts outside its configured file-sharing roots and exits 125,
+# and an earlier version of this script passed that straight through as if it
+# were a verdict. It is not a verdict: it is the scanner never having looked.
+# Any exit code that is not 0 or 1 therefore means "engine unusable, try the
+# next one" rather than "clean".
 run_gitleaks_docker() {
   log "engine: gitleaks (docker)"
+  local rc=0
   docker run --rm \
     --network none \
     -v "$(cd "${TARGET}" && pwd):/repo:ro" \
@@ -65,7 +94,13 @@ run_gitleaks_docker() {
     --no-git \
     --redact \
     --no-banner \
-    --exit-code 1
+    --exit-code 1 || rc=$?
+
+  if [ "${rc}" -gt 1 ]; then
+    log "gitleaks-in-docker could not run (exit ${rc}); falling through"
+    return 2
+  fi
+  return "${rc}"
 }
 
 have_detect_secrets() {
@@ -92,16 +127,30 @@ run_detect_secrets() {
   )
 }
 
+# Engines are tried in preference order. An engine that cannot run hands control
+# to the next one; only exhausting the list is a hard failure. Each candidate is
+# invoked with `|| rc=$?` because `set -e` would otherwise abort on the exit code
+# 1 that means "findings found" -- the one result this script most needs to
+# report.
+rc=2
+
 if command -v gitleaks >/dev/null 2>&1; then
-  run_gitleaks_native
-elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  run_gitleaks_docker
-elif have_detect_secrets; then
-  run_detect_secrets
-else
-  log "ERROR: no secret-scanning engine available."
+  rc=0; run_gitleaks_native || rc=$?
+fi
+
+if [ "${rc}" -eq 2 ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  rc=0; run_gitleaks_docker || rc=$?
+fi
+
+if [ "${rc}" -eq 2 ] && have_detect_secrets; then
+  rc=0; run_detect_secrets || rc=$?
+fi
+
+if [ "${rc}" -eq 2 ]; then
+  log "ERROR: no secret-scanning engine could complete a scan."
   log "Install one of:"
   log "  gitleaks        https://github.com/gitleaks/gitleaks (preferred)"
   log "  detect-secrets  make install   (installs it into ${REPO_DIR}/.venv)"
-  exit 2
 fi
+
+exit "${rc}"

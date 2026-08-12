@@ -62,7 +62,7 @@ class TestReadiness:
         """SR-API-05/SR-OBS-05: driver errors embed the DSN. The response must not."""
         password = "tR0ub4dor-and-3"  # pragma: allowlist secret / gitleaks:allow (deliberate test fixture)
         settings = make_settings(
-            postgres_dsn=f"postgresql://ilip:{password}@127.0.0.1:1/ilip",
+            postgres_dsn=f"postgresql://ilip:{password}@127.0.0.1:1/ilip",  # gitleaks:allow
             readiness_timeout_seconds=2,
         )
         body = TestClient(create_app(settings)).get("/readyz").text

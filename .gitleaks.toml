@@ -17,7 +17,14 @@ tags = ["generic", "ilip"]
 [[rules]]
 id = "ilip-postgres-dsn-with-password"
 description = "Postgres DSN containing an inline password"
-regex = '''postgres(ql)?://[^:\s/]+:[^@\s]{6,}@'''
+# The group is non-capturing on purpose. As `postgres(ql)?://` this rule
+# reported group 1 as the finding's secret, so every hit read "secret: ql" --
+# useless to whoever is triaging, and worse, gitleaks matches allowlist regexes
+# against the reported secret. The `CHANGE_ME` entry below could therefore never
+# suppress a placeholder DSN, because the string it was tested against was "ql".
+# That one stray pair of parentheses caused five of the seven false positives
+# this rule produced.
+regex = '''postgres(?:ql)?://[^:\s/]+:[^@\s]{6,}@'''
 tags = ["dsn", "ilip"]
 
 [allowlist]
@@ -32,12 +39,47 @@ paths = [
     '''\.ruff_cache/''',
     '''\.mypy_cache/''',
     '''\.pytest_cache/''',
+    # Compiled bytecode is a build artifact, not source. It is gitignored and
+    # cannot be committed, and scanning it double-reports whatever the .py file
+    # already says -- seven of the seventeen false positives here were .pyc
+    # copies of findings in the corresponding test files. scripts/secret_scan.sh
+    # already excluded these for detect-secrets; gitleaks did not, which is
+    # exactly the engine disagreement the .env note below warns about.
+    '''__pycache__/''',
+    '''\.py[co]$''',
+    # .env holds real generated local credentials by design and is gitignored so
+    # it cannot be committed; .env.example is committed and stays in scope. Kept
+    # in step with EXCLUDE_REGEX in scripts/secret_scan.sh -- the two engines
+    # must not disagree about what is covered.
+    #
+    # Spelled out name by name rather than as ".env.<not example>": gitleaks
+    # matches with Go's RE2, which has no lookahead, and a config that fails to
+    # compile is a scanner that does not run. Adding a new local env file means
+    # adding it here (and to .gitignore) deliberately.
+    '''(^|/)\.env$''',
+    '''(^|/)\.env\.local$''',
+    '''(^|/)\.env\.dev$''',
+    '''(^|/)\.env\.test$''',
 ]
+# Placeholder markers are matched against the whole source line rather than
+# against the matched secret. A marker's job is to say "the credential-shaped
+# thing on this line is a stand-in", and it usually sits next to the match
+# instead of inside it -- `postgresql://ilip:CHANGE_ME@host` reports only
+# `postgresql://ilip:CHANGE_ME@` as the secret, but `POSTGRES_PASSWORD` markers
+# elsewhere on a line would fall outside the match entirely.
+regexTarget = "line"
 regexes = [
     # Documented placeholders. These must never look like real credentials, and
     # the test suite asserts that .env.example contains no live-shaped value.
     '''CHANGE_ME''',
     '''<[A-Z_]+>''',
+    # Shell/compose variable interpolation is a reference to a secret, not a
+    # secret. `postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/db`
+    # in docker-compose.yml is the *correct* way to write that line -- flagging
+    # it teaches developers that the right pattern trips the scanner. Deliberately
+    # narrow: it requires the `${NAME}` form, so a literal password that merely
+    # contains a `$` (`pa$$w0rd@host`) is still caught.
+    '''\$\{[A-Za-z_][A-Za-z0-9_]*\}''',
 ]
 
 # NOTE, deliberately not an allowlist entry: the SR-SC-06 test plants a fake AWS

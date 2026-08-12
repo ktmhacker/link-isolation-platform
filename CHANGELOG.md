@@ -7,6 +7,108 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-12 — Secret-scan false positives, and a gate testing the wrong engine
+
+The project moved to `~/IND_LINK_CHECK`, off the NTFS drive. Docker can now bind-mount the working
+tree, so `secret_scan.sh` reaches **gitleaks** instead of falling back to detect-secrets — and the
+whole-tree scan reported 17 findings, all false positives. Every one is fixed at its cause rather
+than allowlisted by path.
+
+- **7 were `.pyc` files.** `scripts/secret_scan.sh` excluded `__pycache__` for detect-secrets but
+  `.gitleaks.toml` did not, so gitleaks re-reported every test-file finding from its compiled copy.
+  The two engines must not disagree about scope; they now don't.
+- **5 came from one stray capture group.** `postgres(ql)?://` made gitleaks report `ql` as the
+  matched secret, and gitleaks tests allowlist regexes *against the reported secret* — so the
+  existing `CHANGE_ME` entry could never suppress a placeholder DSN. Now `(?:ql)?`.
+- **`docker-compose.yml` was flagged for writing `${POSTGRES_PASSWORD}`** — the correct pattern.
+  Allowlisted `${NAME}` interpolation, narrowly, so a literal `pa$$w0rd@host` is still caught.
+- **The remaining fixtures got line-scoped `gitleaks:allow` markers**, not path allowlists.
+  Allowlisting `tests/unit/test_config.py` wholesale would blind the scanner to a real credential
+  pasted there later; `.gitleaks.toml` already argues against exactly that.
+
+Verified by planting live-shaped credentials in `src/` and confirming the scan still fails — which
+surfaced two things worth more than the false positives:
+
+- **The planted-secret tests were never exercising gitleaks.** They plant under `tmp_path` (`/tmp`),
+  which Docker will not mount, so they all fell through to detect-secrets while the repository scan
+  and CI used gitleaks. The suite could be fully green without the real gate being asked anything.
+  New `TestEnginesAgree` plants inside the repo, on a path Docker can mount, and calls gitleaks
+  directly.
+- **gitleaks v8.30.1 does not flag an AWS access key ID at all** — checked against the AWS
+  documentation example key and a randomised one, with and without `aws_access_key_id =` context.
+  Recorded as an xfail with remediation rather than papered over.
+
+Also corrected: the GitHub-PAT regression fixture added earlier was 38 characters, not 36, so
+gitleaks' `github-pat` rule would never have matched it. It passed only because detect-secrets
+scores on entropy.
+
+This commit also carries the previous entry's work, which was committed as `243220a` in the old
+`/mnt/drive_d` checkout; that copy is now stale and should not be used.
+
+Fast gate green: 165 passed, 2 xfailed. Not pushed — pushing is manual.
+
+**Created**
+
+- *(none)*
+
+**Updated**
+
+- `.gitignore`
+- `.gitleaks.toml`
+- `CHANGELOG.md`
+- `scripts/secret_scan.sh`
+- `tests/security/test_no_secrets_in_repo.py`
+- `tests/security/test_sr_sc_06_secret_scanning.py`
+- `tests/unit/test_api_health.py`
+- `tests/unit/test_config.py`
+- `tests/unit/test_logging.py`
+
+**Deleted**
+
+- `TXT.txt` (also removed in `243220a`; still present in history at `ae870ef`)
+
+---
+
+## 2026-08-12 — Incident: committed GitHub PAT, and the gate failures that let it through
+
+A GitHub personal access token was committed as `TXT.txt` in `ae870ef` and pushed to `origin/main`
+(private repository). The user was told to revoke it at source; the file is now untracked and moved
+out of the tree. **The blob remains in history at `ae870ef` — purging was deliberately deferred.**
+
+Investigating why SR-SC-06 did not stop it surfaced three defects, all fixed here. The ruleset was
+never at fault: detect-secrets flags the token correctly as "GitHub Token".
+
+1. `secret_scan.sh` chose the docker engine whenever `docker info` succeeded, but a reachable daemon
+   is not a usable one — Docker Desktop refuses bind-mounts outside its file-sharing roots and exits
+   125, which was passed through as the scan's exit code. Callers read that as neither clean nor
+   found. Engines now return 2 for "could not run" and the script falls through to the next.
+2. The working-tree scan covered `.env`, which holds real generated credentials by design and is
+   gitignored. The scan failed for anyone who had run `make dev-env`. `.env` is now excluded, with
+   paired tests asserting `.env.example` stays in scope and `.env` stays gitignored.
+3. `test_dotenv_is_not_committed` asserted `.env` did not *exist* rather than was not *tracked*, so
+   it fired on the ordinary setup path.
+
+Fast gate green: 164 passed, 1 xfailed (was 160).
+
+**Created**
+
+- *(none)*
+
+**Updated**
+
+- `.gitignore`
+- `.gitleaks.toml`
+- `CHANGELOG.md`
+- `scripts/secret_scan.sh`
+- `tests/security/test_no_secrets_in_repo.py`
+- `tests/security/test_sr_sc_06_secret_scanning.py`
+
+**Deleted**
+
+- `TXT.txt` (untracked and removed from the working tree; still present in history at `ae870ef`)
+
+---
+
 ## 2026-08-12 — Milestone 1: Foundations & security rails
 
 Spec approved with decisions D-01…D-08 recorded; Milestone 1 implemented in full. Fast gate green

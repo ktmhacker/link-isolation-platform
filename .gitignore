@@ -7,6 +7,13 @@
 *.p12
 secrets/
 
+# Scratch files at the repo root. A GitHub PAT was once committed as `TXT.txt`
+# (ae870ef) because ad-hoc note files had no ignore rule and were swept into a
+# `git add -A`. Anything matching these belongs outside the repo, not in it.
+/TXT.txt
+/*.token
+/token*.txt
+
 # Python
 __pycache__/
 *.py[cod]
@@ -14,6 +21,10 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# SR-SC-06 plants fixtures inside the repo so Docker can bind-mount them; the
+# fixture removes them, this catches the case where a run dies before it can.
+.sr-sc-06-scratch-*/
 
 # Tooling caches
 .pytest_cache/

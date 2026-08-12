@@ -57,7 +57,7 @@ class TestValueBasedRedaction:
         """asyncpg embeds the DSN — password and all — in connection errors."""
         password = "tR0ub4dor-and-3"  # pragma: allowlist secret / gitleaks:allow (deliberate test fixture)
         error = ConnectionError(
-            f"could not connect to postgresql://ilip:{password}@postgres:5432/ilip"
+            f"could not connect to postgresql://ilip:{password}@postgres:5432/ilip"  # gitleaks:allow
         )
         result = scrub({"error": error}, frozenset({password}))
         assert password not in str(result["error"])

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -33,16 +35,31 @@ _HARDCODED = re.compile(
 
 
 class TestNoCommittedEnvFile:
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
     def test_dotenv_is_not_committed(self, repo_root: Path) -> None:
-        """.env holds live local credentials. Its presence in a checkout is a
-        leak; `make dev-env` generates it and .gitignore keeps it out."""
-        tracked = repo_root / ".env"
-        if tracked.exists():
-            pytest.fail(
-                ".env exists in the repository root. It is gitignored, so this is "
-                "not necessarily committed — but confirm with 'git ls-files .env' "
-                "before pushing."
-            )
+        """.env holds live local credentials and must never be tracked.
+
+        This asks git what is *tracked*, not whether the file exists. An earlier
+        version failed whenever `.env` was present at all — but `make dev-env`
+        creates it deliberately, so the check fired for every developer who had
+        completed setup. Its own failure text conceded as much, telling the
+        reader to go run `git ls-files` to find out the real answer. A control
+        that cries wolf on the happy path is one people learn to skip past, and
+        this suite already carries the scar of a token that got committed while
+        the gates were nominally green.
+        """
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", ".env"],
+            capture_output=True,
+            text=True,
+            cwd=repo_root,
+            check=False,
+        )
+        assert tracked.returncode != 0, (
+            ".env is TRACKED BY GIT. It holds live local credentials. Remove it "
+            "from the index with 'git rm --cached .env' and rotate anything it "
+            "contained — assume every value in it is compromised."
+        )
 
     def test_example_env_exists_and_documents_optionality(self, repo_root: Path) -> None:
         content = (repo_root / ".env.example").read_text(encoding="utf-8")
