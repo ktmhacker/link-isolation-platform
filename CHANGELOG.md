@@ -7,6 +7,66 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-12 — M2 stage 2: OIDC + PKCE, Argon2id local auth, session timeouts
+
+**Milestone 2 is still not complete.** Stage 2 of three; stage 3 is listed at the end.
+
+Delivers SR-ID-01 and SR-ID-06, plus the analyst-mode local auth M2 calls for.
+
+**OIDC (SR-ID-01).** Authorization Code + PKCE, S256 only — `plain` is not offered, because when the
+authorization request is the thing being intercepted the challenge *is* the verifier. ID-token
+validation checks signature, `iss`, `aud`, `exp` and `nonce`, each of which is individually the whole
+of the security in some attack: without `aud`, a token minted for a different relying party on the
+same IdP is accepted, which is why "but it's signed by our IdP" is not sufficient. Algorithm
+confusion is refused structurally — the permitted algorithms are an asymmetric-only allowlist checked
+*before* key selection, so `alg: none` and the HS256-with-the-RSA-public-key trick never reach a
+verifier that could be confused. Keys are resolved from the JWKS by `kid` on every call, so IdP key
+rotation does not invalidate logins mid-flight.
+
+**A design flaw the tests forced out:** PyJWT validates `exp`/`iat` against the process clock and
+offers no override, so the `now` argument was a lie — expiry tests would have passed or failed
+depending on what time the suite ran. Time claims are now checked explicitly against the injected
+clock, and PyJWT's own time verification is disabled.
+
+**Argon2id local auth.** Analyst/demo mode only: `assert_local_auth_permitted` raises in staging and
+production, so the demo shortcut cannot quietly become the production login path (SPEC.md §8.1).
+Verification runs the KDF against a dummy hash even when the account does not exist — skipping it
+turns response latency into a user-enumeration oracle, and the test asserts the dummy hash is
+actually consumed rather than trusting the comment.
+
+**Sessions (SR-ID-06).** Idle *and* absolute timeouts. The absolute one gets the most coverage
+because it is the one usually missing: a test drives a session through eight hours of activity every
+ten minutes and asserts it still dies. Logout revokes server-side — deleting the client's cookie only
+asks the client to forget a credential an attacker already copied. Session identifiers are stored
+hashed, and the stored hash is explicitly tested as not being accepted as the identifier.
+
+**Remaining for stage 3:** device enrollment and durable device identity (SR-ID-05, SR-ATTR-02),
+the `device_session` timeline (SR-ATTR-03), the hash-chained append-only audit log with
+tamper-detection and DB grants (SR-AUD-01…04), ECS/OCSF event shapes (SR-ATTR-01, SR-ATTR-04), and
+wiring all of stages 1–3 into FastAPI routes with per-endpoint authorisation. Two deviations found
+against SPEC.md while reading it for this stage are noted there too — see the commit message.
+
+Fast gate: 401 passed, 1 xfailed.
+
+**Created**
+
+- `src/ilip/identity/oidc.py`
+- `src/ilip/identity/passwords.py`
+- `src/ilip/identity/sessions.py`
+- `tests/unit/identity/test_sr_id_01_oidc.py`
+- `tests/unit/identity/test_sr_id_06_sessions.py`
+- `tests/unit/identity/test_local_auth_argon2.py`
+
+**Updated**
+
+- `CHANGELOG.md`
+
+**Deleted**
+
+- *(none)*
+
+---
+
 ## 2026-08-12 — M2 stage 1: RBAC matrix and machine tokens
 
 **Milestone 2 is not complete.** This is the first of three stages; see *Remaining* below.
