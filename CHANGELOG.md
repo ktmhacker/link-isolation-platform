@@ -7,6 +7,65 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-12 — M2 stage 1: RBAC matrix and machine tokens
+
+**Milestone 2 is not complete.** This is the first of three stages; see *Remaining* below.
+
+Delivers SR-ID-02, SR-ID-03, SR-ID-04, SR-ID-07 and SR-ID-08, with the exhaustive authorisation
+matrix that M2's done-when calls for.
+
+- `ilip.identity.rbac` is the single authorisation decision point. `Principal` is frozen and can
+  only be built from server-side state, so SR-ID-07 ("no request may carry its own role") is a
+  property of the type rather than a check someone has to remember.
+- The machine-token denylist is re-applied on **every request**, not just at issuance — reclassifying
+  a permission as approval-only disarms every token already in the wild, with nothing to hunt down.
+- Machine tokens are hashed at rest with a non-secret lookup prefix, carry a mandatory expiry with a
+  365-day ceiling, and are revoked by producing a new record rather than mutating the old one.
+  Expired, revoked and wrong-secret all raise the identical error, asserted by test: distinguishing
+  them tells an attacker whether a credential ever existed and whether it once worked.
+- The matrix suite restates all four roles by hand rather than importing `ROLE_PERMISSIONS`. Deriving
+  the expectation from the implementation yields a test that agrees with any typo, including one that
+  hands `role.assign` to `user`.
+
+Two bugs the tests caught in the code they were written against:
+
+- `parse_token` split on every `_`, but the secret half is base64url and legitimately contains one —
+  so roughly half of all valid tokens were rejected, nondeterministically.
+- The `noqa` explaining an S105 suppression was itself parsed as a `noqa` directive.
+
+**Environment fix:** the venv copied from drive_d had `.venv/bin/pip` still shebanged to the old
+drive_d interpreter, so `pip install` wrote to one site-packages while `python` read from another —
+installs reported success and imports failed. Use `python -m pip` in this checkout.
+
+**Remaining for M2:** OIDC Authorization Code + PKCE with full ID-token validation (SR-ID-01),
+analyst-mode local auth with Argon2id, session absolute/idle timeouts (SR-ID-06), device enrollment
+and durable device identity (SR-ID-05, SR-ATTR-02), the `device_session` timeline (SR-ATTR-03),
+hash-chained audit log (SR-AUD-01…04), and ECS/OCSF event shapes (SR-ATTR-01, SR-ATTR-04). The
+dependencies those need are pinned here so the next stage does not have to re-run the toolchain.
+
+Fast gate: 322 passed, 1 xfailed.
+
+**Created**
+
+- `src/ilip/identity/__init__.py`
+- `src/ilip/identity/rbac.py`
+- `src/ilip/identity/tokens.py`
+- `tests/unit/identity/__init__.py`
+- `tests/unit/identity/test_rbac_matrix.py`
+- `tests/unit/identity/test_sr_id_machine_tokens.py`
+
+**Updated**
+
+- `CHANGELOG.md`
+- `requirements/base.in`, `requirements/base.txt`
+- `requirements/dev.in`, `requirements/dev.txt`
+
+**Deleted**
+
+- *(none)*
+
+---
+
 ## 2026-08-12 — History purge: the leaked PAT removed from every commit
 
 `git filter-repo --path TXT.txt --invert-paths` over the whole history. The token had been revoked

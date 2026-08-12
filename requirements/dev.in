@@ -22,3 +22,8 @@ httpx2
 # an air-gapped build environment. detect-secrets is pip-installable, so the
 # SR-SC-06 control is *always* runnable rather than conditionally skipped.
 detect-secrets
+
+# M2: unit tests exercise the real data-access layer against SQLite; the
+# Postgres-specific behaviour (grants, chain triggers) is covered by the
+# integration suite instead.
+aiosqlite

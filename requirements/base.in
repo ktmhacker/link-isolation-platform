@@ -1,11 +1,11 @@
-# ILIP runtime dependencies — Milestone 1 (foundations only).
+# ILIP runtime dependencies — Milestones 1–2.
 #
 # SR-SC-01: this file is the source of truth; base.txt is generated with
 # `make deps` (pip-compile --generate-hashes) and is the only thing installed.
 # Never `pip install` into a runtime image without --require-hashes.
 #
 # Milestone discipline: no dependency lands here before the milestone that
-# needs it. Playwright, SQLAlchemy, STIX libraries etc. are deliberately absent.
+# needs it. Playwright and STIX libraries are deliberately still absent.
 
 fastapi
 uvicorn[standard]
@@ -17,3 +17,9 @@ structlog
 asyncpg          # Postgres liveness
 redis            # Redis liveness
 httpx            # MinIO/S3 liveness over its HTTP health endpoint
+
+# --- Milestone 2: identity, RBAC, attribution, audit -------------------------
+sqlalchemy       # the single data-access layer RBAC is enforced in (SR-ID-07)
+argon2-cffi      # Argon2id for analyst-mode local auth (M2 "Delivers")
+pyjwt            # OIDC ID-token validation: iss/aud/exp/nonce/sig (SR-ID-01)
+cryptography     # JWKS key material for pyjwt; device certs (SR-ID-05)
