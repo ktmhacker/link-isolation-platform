@@ -19,6 +19,7 @@ than logged.
 
 from __future__ import annotations
 
+import datetime as dt
 import enum
 import os
 from dataclasses import dataclass
@@ -220,6 +221,18 @@ class Settings(BaseSettings):
     oidc_issuer: str | None = None
     oidc_client_id: str | None = None
     oidc_client_secret: SecretStr | None = None
+
+    # ---- Audit --------------------------------------------------------------------
+    #: SR-AUD-04. The documented default is 365 days (SPEC.md §10). The floor is
+    #: 1 day rather than 0 because a zero-day retention is a disabled audit log
+    #: written as a number, and it should not be reachable by a typo in an
+    #: environment variable.
+    audit_retention_days: int = Field(default=365, ge=1, le=3650)
+
+    @property
+    def audit_retention(self) -> dt.timedelta:
+        """The configured audit retention window (SR-AUD-04)."""
+        return dt.timedelta(days=self.audit_retention_days)
 
     # ---- Validation ---------------------------------------------------------------
 

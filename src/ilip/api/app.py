@@ -1,8 +1,12 @@
 """FastAPI application factory.
 
-M1 exposes health, readiness and version only. Submission intake is M3 and is
-not stubbed here — an unauthenticated intake route, even a placeholder one,
-would violate SR-API-01 the moment it existed.
+M1 exposed health, readiness and version. M2 adds the authenticated surface —
+sessions, device enrollment, the device-usage timeline, the audit log and the
+allowlist — each route declaring the one permission it needs (`ilip.api.deps`).
+
+Submission intake is still absent. It is M3, and it is not stubbed here: an
+unauthenticated intake route, even a placeholder one, would violate SR-API-01
+the moment it existed.
 """
 
 from __future__ import annotations
@@ -14,7 +18,8 @@ from fastapi import FastAPI
 
 from ilip.__about__ import __version__
 from ilip.api.middleware import SecurityHeadersMiddleware, TraceContextMiddleware
-from ilip.api.routes import health
+from ilip.api.routes import health, identity
+from ilip.api.state import Store
 from ilip.core.config import Environment, Settings, get_settings
 from ilip.core.logging import configure_logging, get_logger
 
@@ -42,6 +47,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if resolved.environment is Environment.dev else None,
     )
     app.state.settings = resolved
+    # The M2 stand-in for the persistence layer. See ilip.api.state.
+    app.state.store = Store()
 
     # Order matters: security headers wrap the trace middleware so headers are
     # applied to responses generated on error paths too.
@@ -49,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(TraceContextMiddleware, settings=resolved)
 
     app.include_router(health.router)
+    app.include_router(identity.router)
     return app
 
 

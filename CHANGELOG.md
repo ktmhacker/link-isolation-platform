@@ -7,6 +7,116 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-13 — M2 stage 3: device identity, the timeline, the audit chain, and the routes
+
+**Milestone 2 is now feature-complete.** Third of three stages. Delivers SR-ID-05, SR-ATTR-01 to
+SR-ATTR-04 and SR-AUD-01 to SR-AUD-04, and wires stages 1 to 3 into FastAPI behind per-endpoint
+authorisation.
+
+**Durable device identity (SR-ID-05, SR-ATTR-02).** Enrollment consumes an admin-issued or
+MDM-derived credential — single-use, expiring, hashed at rest — and there is deliberately no
+self-service kind, because "the device asked nicely" is not a credential. Resolution is strictly
+ordered: enrollment ID, then machine SID, then hardware UUID. The order is by forgeability rather
+than convenience — the enrollment ID is issued by us, the machine SID survives a rename but not a
+re-image, and the hardware UUID is reported by the endpoint and spoofable by anything running as
+SYSTEM. A test asserts a weaker identifier cannot shadow a stronger one, which is the attack the
+ordering exists to stop. **Hostname is never consulted**, so the rename-the-host test resolves to the
+same device, and two machines that share a recycled hostname stay distinct.
+
+**The device-usage timeline (SR-ATTR-03).** `device_session` intervals, half-open, never rewritten
+after they close. The obvious design — a `current_user` column on the device — is what the model
+avoids, because reassignment would overwrite the answer to every question about the past. The tests
+drive a shared kiosk through three users and then a fourth, and assert that "who was on this machine
+at 07:00" still answers *alice*. The handover instant belongs to the session starting then: without a
+stated convention a boundary event is attributed to two users or to none, and both are wrong in an
+investigation.
+
+**The audit chain (SR-AUD-01, SR-AUD-02).** Each entry hashes its own content plus its predecessor's
+hash. Fields are **length-prefixed** before hashing, not separator-joined — with a separator,
+`actor_id="alice", target="artifact"` and `actor_id="alicearte", target="fact"` hash identically, so
+an attacker controlling one field could forge a different entry with the same hash. There is a test
+for exactly that pair. Detection covers editing, re-hashing after an edit (the link to the *next*
+entry catches it), reordering, insertion, and deletion from the middle or the tail.
+
+**The limitation is asserted, not hidden.** Truncating the *head* leaves a chain that verifies
+perfectly, because the evidence those entries existed went with them. No self-contained log can see
+this. There is a test named `test_truncating_the_head_is_invisible_without_an_anchor` that passes by
+*not* raising, so the gap cannot be quietly forgotten, and `head_checkpoint` produces the external
+anchor that closes it.
+
+**Append-only in the database (SR-AUD-03).** `deploy/sql/001_audit_append_only.sql`: the `ilip_app`
+role gets INSERT and SELECT and nothing else, plus a trigger that raises on UPDATE/DELETE regardless
+of who asks. Two layers because the realistic regression is a later migration saying `GRANT ALL`, not
+a deliberate `GRANT DELETE`. Verified twice — unit tests assert what the migration says, and
+`tests/integration/test_sr_aud_03_append_only.py` runs it against the real Postgres and confirms the
+app role is refused UPDATE, DELETE and TRUNCATE while the trigger stops even the owner. **10/10
+integration assertions pass against live Postgres.**
+
+**ECS and OCSF (SR-ATTR-01, SR-ATTR-04).** An event that cannot name its trace, device, user and
+logon session refuses to construct, rather than being dropped at emit time. The server clock is the
+event time; the endpoint's claimed time is retained separately, with the skew surfaced — an
+endpoint's clock is set by whoever controls the endpoint, and an attacker who picks the timestamp can
+sort their actions to before the alert that caught them. Both shapes are total functions of the
+envelope rather than one derived from the other, and a test asserts they agree field by field.
+
+**Route wiring.** Ten authenticated endpoints, each declaring exactly one permission. The
+authorisation sweep is exhaustive — every endpoint against every role, compared to the matrix — so a
+route that forgets its dependency fails even though the matrix is correct, which is the failure a
+matrix-only test cannot see. A separate test enumerates the app's routes and fails if one has no
+authorisation test at all. Denied requests are audited: auditing only successes leaves a probing
+insider invisible. Requests carrying both a cookie and a bearer token are refused rather than ranked.
+
+Retention is configurable via `ILIP_AUDIT_RETENTION_DAYS`, default 365 (SR-AUD-04), and is a *query*
+rather than a delete — pruning breaks verification from sequence 0, so the decision stays where an
+anchor can be written first.
+
+`ilip.api.state.Store` is an in-memory stand-in for the persistence layer arriving in M3, and is
+labelled as one. The rules it holds — the chain, the tokens, the sessions — are the real
+implementations; only the container is temporary.
+
+**Unrelated pre-existing breakage found while running the stack:** the API container does not start.
+`deploy/images/api.Dockerfile` passes `--log-config /dev/null` to uvicorn, which this pinned uvicorn
+rejects with `RuntimeError: /dev/null is an empty file`. It is an M1 defect, untouched by this stage,
+and it means the Compose-backed API tests cannot currently run. Postgres, Redis and MinIO come up
+healthy, which is why the SR-AUD-03 integration test could be verified.
+
+Fast gate: 635 passed, 10 skipped, 1 xfailed (was 427). Integration: 10 passed against live Postgres.
+
+**Created**
+
+- `src/ilip/identity/devices.py`
+- `src/ilip/identity/device_sessions.py`
+- `src/ilip/audit/__init__.py`
+- `src/ilip/audit/chain.py`
+- `src/ilip/audit/events.py`
+- `src/ilip/api/deps.py`
+- `src/ilip/api/state.py`
+- `src/ilip/api/routes/identity.py`
+- `deploy/sql/001_audit_append_only.sql`
+- `tests/unit/identity/test_sr_id_05_devices.py`
+- `tests/unit/identity/test_sr_attr_03_device_timeline.py`
+- `tests/unit/audit/test_sr_aud_01_02_chain.py`
+- `tests/unit/audit/test_sr_aud_03_db_grants.py`
+- `tests/unit/audit/test_sr_attr_01_04_event_shapes.py`
+- `tests/unit/api/test_route_authorization.py`
+- `tests/integration/test_sr_aud_03_append_only.py`
+
+**Updated**
+
+- `src/ilip/api/app.py`
+- `src/ilip/core/config.py`
+- `tests/unit/test_api_health.py` — the M1 attack-surface guard asserted the whole schema was three
+  read-only endpoints. Rewritten to assert the property it was actually protecting: the
+  *unauthenticated* surface is still those three, and every other route returns 401 without a
+  credential.
+- `CHANGELOG.md`
+
+**Deleted**
+
+- *(none)*
+
+---
+
 ## 2026-08-13 — Spec conformance: machine-token format and the analyst allowlist grant
 
 Corrects the two deviations from SPEC.md recorded during stage 2. In both the spec was right and the

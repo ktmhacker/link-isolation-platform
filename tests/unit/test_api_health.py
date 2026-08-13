@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import ClassVar
 
 import pytest
 from fastapi.testclient import TestClient
@@ -156,22 +157,37 @@ class TestSecurityHeaders:
 
 
 class TestAttackSurface:
-    def test_the_whole_published_surface_is_three_read_only_endpoints(self) -> None:
-        """SR-API-01: intake arrives in M3 *with* authentication. A placeholder
-        route would be an unauthenticated submission endpoint for as long as it
-        existed.
+    #: The only paths that answer without a credential. M2 added an
+    #: authenticated surface; this set did not grow, and it is the one that
+    #: matters — an unauthenticated route is reachable by the internet.
+    UNAUTHENTICATED_PATHS: ClassVar[set[str]] = {"/healthz", "/readyz", "/version"}
 
-        Enumerated from the OpenAPI schema rather than ``app.routes``: the schema
-        is the supported, public description of the surface, and it stays correct
-        as the framework's internal route objects change shape.
+    def test_the_unauthenticated_surface_is_three_read_only_endpoints(self) -> None:
+        """SR-API-01. Enumerated from the OpenAPI schema rather than
+        ``app.routes``: the schema is the supported, public description of the
+        surface, and it stays correct as the framework's internal route objects
+        change shape.
+
+        M2 stage 3 added authenticated routes, so this no longer asserts the
+        whole schema — it asserts that everything outside the health trio
+        demands a credential, which is what the requirement is actually about.
         """
         client = TestClient(create_app(make_settings(environment="dev")))
         schema = client.get("/openapi.json").json()
-        assert set(schema["paths"]) == {"/healthz", "/readyz", "/version"}
-        methods = {
-            method.upper() for operations in schema["paths"].values() for method in operations
-        }
-        assert methods == {"GET"}, f"a write method is exposed in M1: {methods}"
+
+        assert set(schema["paths"]) >= self.UNAUTHENTICATED_PATHS
+
+        for path, operations in schema["paths"].items():
+            if path in self.UNAUTHENTICATED_PATHS:
+                methods = {m.upper() for m in operations}
+                assert methods == {"GET"}, f"{path} is public and not read-only: {methods}"
+                continue
+            for method in operations:
+                response = client.request(method.upper(), path.replace("{device_id}", "x"))
+                assert response.status_code == 401, (
+                    f"{method.upper()} {path} answered {response.status_code} "
+                    "without a credential"
+                )
 
     @pytest.mark.parametrize(
         "path",
