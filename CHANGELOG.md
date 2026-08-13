@@ -7,6 +7,58 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-13 — Fix: the API container could not start (uvicorn `--log-config /dev/null`)
+
+Closes the M1 defect recorded in the stage 3 entry. The API container crash-looped on every boot, so
+the Compose-backed API tests had never been runnable.
+
+**The cause.** `--log-config /dev/null` was intended to stop uvicorn installing its own logging
+configuration over the structlog pipeline. But uvicorn dispatches on the file extension: with no
+recognised suffix it falls through to `logging.config.fileConfig`, which refuses an empty file with
+`RuntimeError: /dev/null is an empty file`. An empty *file* is not an empty *configuration*, which is
+what was wanted.
+
+**The fix.** `deploy/images/uvicorn-logging.json` — a valid dictConfig declaring `version` and
+`disable_existing_loggers: false` and nothing else. uvicorn applies it, installs no handlers of its
+own, and `_route_stdlib_logging` in `ilip.core.logging` then routes uvicorn's loggers through the
+same scrubber as ours. Dropping the flag entirely would also have booted, but uvicorn would have
+installed plaintext handlers, and an unredacted DSN from an asyncpg connection error would reach the
+log stream (SR-OBS-05). The intent was right; only the mechanism was wrong.
+
+**Two packaging faults found while fixing it**, both worth recording because they present as
+something other than what they are:
+
+- `COPY` preserves the build context's file mode. This repo's checkout carries 0660, so the config
+  landed unreadable by the unprivileged runtime user — `Path ... is not readable`. Now `--chmod=0444`,
+  explicit rather than inherited, so a different umask cannot reintroduce it.
+- `COPY --chmod` also applies to the directories it creates, and 0444 on a directory omits the
+  traverse bit. That presents as `Path ... does not exist`, because the path cannot be walked at all.
+  `/etc/ilip` is now created ahead of the COPY with `chmod 0555`.
+
+**Result.** The API container reports healthy. Every log line is JSON, uvicorn's own
+`Started server process` and access lines included — better than the original arrangement, where
+those would have been plaintext. `/healthz` answers 200 and `/session` answers 401, so the M2 routes
+are live in the container and refusing unauthenticated callers.
+
+Fast gate: 635 passed, 10 skipped, 1 xfailed. **Integration: 28 passed** — up from 10, since the 18
+Compose-backed API tests can now run for the first time. `test_container_logs_contain_no_credentials`
+executed rather than skipping.
+
+**Created**
+
+- `deploy/images/uvicorn-logging.json`
+
+**Updated**
+
+- `deploy/images/api.Dockerfile`
+- `CHANGELOG.md`
+
+**Deleted**
+
+- *(none)*
+
+---
+
 ## 2026-08-13 — M2 stage 3: device identity, the timeline, the audit chain, and the routes
 
 **Milestone 2 is now feature-complete.** Third of three stages. Delivers SR-ID-05, SR-ATTR-01 to

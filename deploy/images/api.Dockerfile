@@ -47,6 +47,22 @@ RUN groupadd --gid 10001 ilip \
 
 COPY --from=builder --chown=root:root /opt/venv /opt/venv
 
+# A valid dictConfig that installs nothing. See the CMD comment below.
+#
+# The directory is created explicitly because COPY applies --chmod to the
+# directories it creates as well as to the file, and 0444 on a directory omits
+# the traverse bit — which presents as the file not existing rather than as a
+# permission error, since the path cannot be walked.
+RUN mkdir -p /etc/ilip && chmod 0555 /etc/ilip
+
+# --chmod is explicit rather than inherited: COPY otherwise preserves the mode
+# from the build context, and a checkout whose umask produced 0660 yields a file
+# the unprivileged runtime user cannot read. Root-owned and world-readable is
+# right here — it is configuration, it is not secret, and nothing in the
+# container should be able to rewrite it.
+COPY --chown=root:root --chmod=0444 \
+     deploy/images/uvicorn-logging.json /etc/ilip/uvicorn-logging.json
+
 USER 10001:10001
 WORKDIR /srv
 
@@ -57,9 +73,20 @@ EXPOSE 8000
 # --proxy-headers is deliberately NOT set: nothing terminates TLS in front of
 # this yet, so trusting X-Forwarded-* would let a caller forge its own source IP
 # in the audit trail. It is enabled with the real ingress in M14.
+#
+# --log-config points at a dictConfig that declares no handlers, so uvicorn does
+# not install its own. Everything is then routed by `_route_stdlib_logging` in
+# ilip.core.logging, which puts uvicorn's loggers through the same scrubber as
+# ours — without that, a DSN in an asyncpg connection error would reach the log
+# stream unredacted (SR-OBS-05).
+#
+# This was `/dev/null` and the container did not start: uvicorn dispatches on the
+# file extension and hands the path to `logging.config.fileConfig`, which rejects
+# an empty file with `RuntimeError: /dev/null is an empty file`. An empty file is
+# not the same thing as an empty configuration, which is what was wanted.
 CMD ["uvicorn", "ilip.api.app:create_app", \
      "--factory", \
      "--host", "0.0.0.0", \
      "--port", "8000", \
      "--no-server-header", \
-     "--log-config", "/dev/null"]
+     "--log-config", "/etc/ilip/uvicorn-logging.json"]
