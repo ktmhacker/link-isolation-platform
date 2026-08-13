@@ -55,7 +55,7 @@ EXPECTED_GRANTS: dict[Role, set[Permission]] = {
         P.verdict_read,
         P.ioc_approve,
         P.ioc_revoke,
-        P.allowlist_change,
+        P.allowlist_propose,
         P.device_read,
         P.device_timeline_read,
     },
@@ -163,6 +163,28 @@ class TestPrivilegedPermissionsAreAdminOnly:
             f"{permission.value} must be admin-only; also held by "
             f"{sorted(r.value for r in holders - {Role.admin})}"
         )
+
+    def test_analyst_may_propose_an_allowlist_change_but_not_make_one(self) -> None:
+        """SPEC.md §8.2 gives analyst `propose` on allowlist management, not `✓`.
+
+        The distinction is the whole control. An analyst investigating an
+        incident is exactly the person with a motive to allowlist the domain
+        under investigation, and exactly the person who should not be able to do
+        it without a second pair of eyes.
+        """
+        analyst = human(R.analyst)
+        assert principal_allows(analyst, P.allowlist_propose) is True
+        assert principal_allows(analyst, P.allowlist_change) is False
+
+    def test_only_admin_can_change_the_allowlist(self) -> None:
+        holders = {r for r in Role if principal_allows(human(r), P.allowlist_change)}
+        assert holders == {Role.admin}
+
+    def test_proposing_is_not_open_to_everyone_either(self) -> None:
+        """A propose right held by `user` would make the review queue an
+        unauthenticated-adjacent input; §8.2 gives it to analyst and admin only."""
+        assert principal_allows(human(R.user), P.allowlist_propose) is False
+        assert principal_allows(human(R.integration), P.allowlist_propose) is False
 
     def test_no_role_below_analyst_can_approve_an_ioc(self) -> None:
         assert not principal_allows(human(R.user), P.ioc_approve)
@@ -302,6 +324,8 @@ def test_no_permission_is_orphaned_from_every_role() -> None:
         P.token_revoke,
         P.token_list,
         P.device_enroll,
+        # SPEC.md §8.2: analyst proposes, admin disposes.
+        P.allowlist_change,
     }
     for permission in Permission:
         holders = {r for r in Role if permission in EXPECTED_GRANTS[r]}

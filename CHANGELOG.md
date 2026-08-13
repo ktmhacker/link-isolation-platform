@@ -7,6 +7,58 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-13 — Spec conformance: machine-token format and the analyst allowlist grant
+
+Corrects the two deviations from SPEC.md recorded during stage 2. In both the spec was right and the
+code was wrong, so the code moved. No behaviour here is new capability; it is the removal of two
+places where the implementation was quietly more permissive than the design.
+
+**Machine-token format (§8.1).** `ilip_<prefix>_<secret>` becomes the specified
+`ilip_<env>_<key_id>_<secret>`. Done now, while the answer to "how many tokens are in the wild" is
+still zero — the same change after issuance is a migration with a compatibility window, and a
+compatibility window that accepts the old three-segment form makes the environment segment optional,
+which is the same as not having it.
+
+The `env` segment is enforced rather than recorded. `verify_token` now requires the environment the
+deployment is running as, and checks it against *both* the presented token and the stored record.
+Checking only token-against-record would accept a production database snapshot restored into
+staging, because that snapshot brings the matching rows with it — the case the second half exists
+for. An environment mismatch raises the same `token not recognised` as every other failure and is
+asserted into the existing indistinguishability test: telling a caller their token is valid somewhere
+else confirms the credential is live.
+
+`prefix` is renamed `key_id` after the spec, and `parse_token` returns a named triple. Verification
+now also confirms the presented `key_id` matches the record it was looked up against, so a lookup
+bug cannot become an authentication bug.
+
+**Analyst allowlist rights (§8.2).** The matrix granted `analyst` `allowlist_change` outright where
+the spec gives *propose*. Split into `allowlist.propose` (analyst, admin) and `allowlist.change`
+(admin only). The distinction is the control: the allowlist is what stops a verdict from blocking a
+legitimate domain org-wide (§7.3), and an analyst investigating an incident is simultaneously the
+person best placed to judge a domain and the person with the clearest motive to unblock the one
+domain the incident is about. `allowlist.propose` is also on the machine-token denylist — a leaked
+integration token should not be able to fill the review queue.
+
+Fast gate: 427 passed, 1 xfailed (was 401).
+
+**Created**
+
+- *(none)*
+
+**Updated**
+
+- `src/ilip/identity/tokens.py`
+- `src/ilip/identity/rbac.py`
+- `tests/unit/identity/test_sr_id_machine_tokens.py`
+- `tests/unit/identity/test_rbac_matrix.py`
+- `CHANGELOG.md`
+
+**Deleted**
+
+- *(none)*
+
+---
+
 ## 2026-08-12 — M2 stage 2: OIDC + PKCE, Argon2id local auth, session timeouts
 
 **Milestone 2 is still not complete.** Stage 2 of three; stage 3 is listed at the end.

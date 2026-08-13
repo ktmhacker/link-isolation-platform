@@ -69,6 +69,12 @@ class Permission(enum.StrEnum):
     # Analyst workflow. `ioc.approve` is an approval scope in the SR-ID-04 sense.
     ioc_approve = "ioc.approve"
     ioc_revoke = "ioc.revoke"
+    #: SPEC.md §8.2 gives `analyst` *propose* on allowlist management and reserves
+    #: the change itself for `admin`. They are two permissions because they are
+    #: two different powers: the allowlist is what stops a verdict from blocking a
+    #: legitimate domain org-wide (§7.3), so an analyst who could edit it directly
+    #: could unblock the one domain an incident is about, alone and unreviewed.
+    allowlist_propose = "allowlist.propose"
     allowlist_change = "allowlist.change"
 
     # Device attribution (M2 stage 2).
@@ -102,6 +108,7 @@ MACHINE_TOKEN_FORBIDDEN_PERMISSIONS: Final[frozenset[Permission]] = frozenset(
     {
         Permission.ioc_approve,
         Permission.ioc_revoke,
+        Permission.allowlist_propose,
         Permission.allowlist_change,
         Permission.role_assign,
         Permission.config_change,
@@ -134,7 +141,7 @@ ROLE_PERMISSIONS: Final[dict[Role, frozenset[Permission]]] = {
             Permission.verdict_read,
             Permission.ioc_approve,
             Permission.ioc_revoke,
-            Permission.allowlist_change,
+            Permission.allowlist_propose,
             Permission.device_read,
             Permission.device_timeline_read,
         }
