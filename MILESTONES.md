@@ -1,6 +1,6 @@
 # MILESTONES.md — ILIP Build Plan
 
-**Status:** Approved. **M1 and M2 complete**; **M3 feature-complete, integration suite not yet run**.
+**Status:** Approved. **M1, M2 and M3 complete**; M4 not started.
 **Companion to:** [SPEC.md](./SPEC.md) (this is the expanded form of SPEC.md §13)
 **Version:** 0.1.0
 **Date:** 2026-08-12
@@ -73,7 +73,7 @@ Phase overview:
 
 ---
 
-### M3 — Intake API, queue, abuse controls ⚠️ feature-complete; awaiting the Compose-backed run
+### M3 — Intake API, queue, abuse controls ✅ complete
 
 **Delivers**
 - `POST /v1/submissions` with authentication mandatory on every path.

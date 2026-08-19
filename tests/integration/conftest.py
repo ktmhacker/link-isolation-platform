@@ -122,7 +122,10 @@ def compose_exec(
 #: which is what the API's own connection has.
 _PSQL = (
     'PGPASSWORD="$POSTGRES_PASSWORD" '
-    'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+    'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+    # Read by 000_app_role.sql. Expanded inside the container from the
+    # environment Compose already set there, so no credential reaches an argv.
+    '-v app_password="$POSTGRES_APP_PASSWORD" -v db_name="$POSTGRES_DB"'
 )
 
 
@@ -135,3 +138,50 @@ def psql(sql: str, *, role: str | None = None) -> subprocess.CompletedProcess[st
 def redis_cli(command: str) -> subprocess.CompletedProcess[str]:
     """Run redis-cli inside the redis container, authenticating from its own env."""
     return compose_exec("redis", f'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" {command}')
+
+
+def compose_logs(service: str | None = None) -> str:
+    """Container logs, read the way every other compose call here reads them.
+
+    `--env-file` is not optional. The compose file requires POSTGRES_USER and
+    friends, and Compose resolves `.env` relative to the *project* directory —
+    which defaults to the compose file's own directory, `deploy/compose/`, not
+    the repository root. Without it the command fails on interpolation and
+    returns empty output, which reads to a caller as "the log said nothing"
+    rather than as "the command did not run".
+    """
+    command = [
+        "docker",
+        "compose",
+        "-f",
+        str(COMPOSE_FILE),
+        "--env-file",
+        str(REPO_ROOT / ".env"),
+        "logs",
+        "--no-color",
+    ]
+    if service:
+        command.append(service)
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        pytest.fail(f"docker compose logs failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def env_value(name: str) -> str | None:
+    """Read one variable from the generated `.env`.
+
+    The suite reads the file rather than the process environment. A test that
+    skips unless somebody remembered to export a variable is a test that
+    silently does not run — and `test_container_logs_contain_no_credentials`
+    is the assertion that the deployment does not leak its own database
+    password, which is precisely the one that must not be optional.
+    """
+    path = REPO_ROOT / ".env"
+    if not path.exists():
+        return None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(f"{name}="):
+            return stripped.split("=", 1)[1]
+    return None

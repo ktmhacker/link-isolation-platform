@@ -137,13 +137,21 @@ compose-logs: ## Follow stack logs
 
 .PHONY: migrate
 migrate: ## Apply deploy/sql to a running stack, as the database owner
-	@# The entrypoint applies these automatically on a *fresh* volume. This is
-	@# the upgrade path for a volume that already exists — the same files, run
-	@# by the same role, so the two paths cannot diverge.
+	@# The only path by which schema reaches the database. Deliberately not the
+	@# image's initdb hook: that needs a bind mount, a bind mount carries the
+	@# host's file modes, and git does not track read bits — so whether Postgres
+	@# starts at all would depend on the umask of whoever cloned the repository.
+	@#
+	@# Run as the owner. `ilip_app`, which the API connects as, holds no CREATE
+	@# and could not apply these even if it were asked to. Every value psql
+	@# needs is read from the container's own environment, so no credential
+	@# appears in an argv that `ps` can read.
 	@for file in deploy/sql/*.sql; do \
 	  echo "applying $$file"; \
 	  $(COMPOSE) --env-file .env exec -T postgres sh -c \
-	    'PGPASSWORD="$$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' \
+	    'PGPASSWORD="$$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 \
+	       -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
+	       -v app_password="$$POSTGRES_APP_PASSWORD" -v db_name="$$POSTGRES_DB"' \
 	    < "$$file" >/dev/null || exit 1; \
 	done
 	@echo "schema applied"
@@ -158,6 +166,7 @@ test-integration: ## Compose-backed end-to-end tests
 	  exit 1; }
 	@$(MAKE) --no-print-directory dev-env || true
 	$(MAKE) compose-up
+	$(MAKE) migrate
 	-$(PYTEST) -m integration -v
 	@status=$$?; $(MAKE) compose-down; exit $$status
 

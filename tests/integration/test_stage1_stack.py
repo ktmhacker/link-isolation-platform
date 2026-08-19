@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.integration.conftest import docker_inspect
+from tests.integration.conftest import compose_logs, docker_inspect, env_value
 
 pytestmark = pytest.mark.integration
 
@@ -125,45 +125,36 @@ class TestLoggingDiscipline:
     def test_startup_log_declares_degraded_capabilities(self) -> None:
         """SR-OBS-04: an operator reading the first lines of the log learns what
         this deployment cannot do, without inspecting the environment."""
-        import subprocess
+        logs = compose_logs("api")
+        assert "capability_degraded" in logs, logs[-2000:]
+        assert "degraded_mode_active" in logs
 
-        result = subprocess.run(
-            [
-                "docker",
-                "compose",
-                "-f",
-                "deploy/compose/docker-compose.yml",
-                "logs",
-                "--no-color",
-                "api",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert "capability_degraded" in result.stdout, result.stdout[-2000:]
-        assert "degraded_mode_active" in result.stdout
+    def test_startup_log_declares_whether_intake_is_available(self) -> None:
+        """M3's addition to the same report. Whether submissions can be accepted,
+        and on what, is an operational fact an operator needs at a glance —
+        above all when the answer is "on single-process abuse controls", which
+        must never be something a deployment discovers by measuring its own rate
+        limit."""
+        logs = compose_logs("api")
+        assert "intake_posture" in logs, logs[-2000:]
+        assert "intake_ready" in logs
 
-    def test_container_logs_contain_no_credentials(self) -> None:
-        """The DSN is passed to the API as an environment variable and appears in
-        driver errors. It must never appear in the log stream (SR-OBS-05)."""
-        import os
-        import subprocess
+    @pytest.mark.parametrize(
+        "variable",
+        ["POSTGRES_PASSWORD", "POSTGRES_APP_PASSWORD", "REDIS_PASSWORD", "MINIO_ROOT_PASSWORD"],
+    )
+    def test_container_logs_contain_no_credentials(self, variable: str) -> None:
+        """Every credential the stack holds, checked against the whole log stream.
 
-        password = os.environ.get("POSTGRES_PASSWORD")
-        if not password:
-            pytest.skip("POSTGRES_PASSWORD not exported into the test environment")
-        result = subprocess.run(
-            [
-                "docker",
-                "compose",
-                "-f",
-                "deploy/compose/docker-compose.yml",
-                "logs",
-                "--no-color",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert password not in result.stdout
+        The DSN is passed to the API as an environment variable and appears in
+        driver errors; the same is true of the Redis URL and the object-store
+        key. None may reach the log stream (SR-OBS-05).
+
+        Read from `.env` rather than from the process environment. This
+        previously skipped unless somebody had exported POSTGRES_PASSWORD, which
+        made the one assertion that the deployment does not leak its own
+        password conditional on an export nobody performs.
+        """
+        secret = env_value(variable)
+        assert secret, f"{variable} is not set in .env — run 'make dev-env'"
+        assert secret not in compose_logs()

@@ -42,7 +42,9 @@ run behind is built and proven in M4.
 
 The API connects to Postgres as `ilip_app`, a role that holds no `CREATE` and no
 `DELETE`. That is what makes the append-only audit log a control rather than a
-convention; see `deploy/sql/000_app_role.sh`.
+convention; see `deploy/sql/000_app_role.sql`. Schema is applied by `make migrate`
+as the database owner — deliberately not by the image's initdb hook, which needs a
+bind mount whose readability depends on the umask of whoever cloned the repo.
 
 Known gaps are listed at the bottom of this file rather than left implicit.
 
@@ -55,7 +57,7 @@ make install          # venv + hash-verified dependencies
 make test             # the fast gate: lint, types, unit+security, secrets, pins, sql
 make dev-env          # generate .env with randomised local credentials
 make compose-up       # bring the Stage-1 stack up
-make migrate          # re-apply deploy/sql to a volume that already exists
+make migrate          # apply deploy/sql — the only path schema reaches the DB
 curl -s localhost:8000/readyz | jq
 make test-integration # Compose-backed end-to-end + hardening assertions
 ```

@@ -33,9 +33,15 @@ SQL_DIR = REPO_ROOT / "deploy" / "sql"
 #: Matches ILIP_QUEUE_STREAM / ILIP_QUEUE_CONSUMER_GROUP defaults.
 STREAM = "ilip:jobs"
 
-#: Planted as the token's subject. If it appears in the job payload, the
-#: detonation zone has been handed the submitter's identity.
-SUBJECT = "svc-integration-marker"
+#: Prefix for the planted token subject. If the subject appears in a job
+#: payload, the detonation zone has been handed the submitter's identity.
+#:
+#: The suffix is random per run, and that is not cosmetic: the rate-limit key is
+#: the subject id, so a fixed one makes the module unrepeatable inside its own
+#: sixty-second window — the second run of the day exhausts a budget the first
+#: run spent. A test suite that only passes when it has not been run recently is
+#: a test suite nobody trusts.
+SUBJECT_PREFIX = "svc-integration-marker"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -55,8 +61,26 @@ def applied_migrations(docker_available: bool) -> None:
             pytest.fail(f"could not apply {path.name}: {result.stderr.strip()}")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def clean_rate_limit_counters(applied_migrations: None) -> None:
+    """Start the module from an empty limiter.
+
+    Belt and braces beside the per-run subject: a leftover tenant counter from
+    an earlier run would refuse submissions this module has not made.
+    """
+    redis_cli(
+        "EVAL \"for _,k in ipairs(redis.call('KEYS', 'ilip:rl:*')) do "
+        "redis.call('DEL', k) end return 1\" 0"
+    )
+
+
 @pytest.fixture(scope="module")
-def machine_token() -> str:
+def subject() -> str:
+    return f"{SUBJECT_PREFIX}-{secrets.token_hex(6)}"
+
+
+@pytest.fixture(scope="module")
+def machine_token(subject: str) -> str:
     """A real machine token, stored the way the application stores one.
 
     The row holds a hash and a lookup prefix; the plaintext exists only here.
@@ -70,14 +94,14 @@ def machine_token() -> str:
 
     result = psql(
         f"""
-        DELETE FROM api_token WHERE subject_id = '{SUBJECT}';
+        DELETE FROM api_token WHERE subject_id = '{subject}';
         INSERT INTO api_token (
             token_id, tenant_id, environment, key_id, secret_hash, role, scopes,
             subject_id, issued_by, issued_at, expires_at, ip_allowlist
         ) VALUES (
             '{key_id}', 'default', 'dev', '{key_id}', '{secret_hash}',
             'integration', '["submission.create", "verdict.read"]'::jsonb,
-            '{SUBJECT}', 'admin-1', now(), now() + interval '1 day', '[]'::jsonb
+            '{subject}', 'admin-1', now(), now() + interval '1 day', '[]'::jsonb
         );
         """
     )
@@ -154,7 +178,7 @@ class TestTheApplicationRunsAsTheRestrictedRole:
 
 class TestAnEndToEndSubmission:
     def test_a_submission_is_accepted_and_recorded(
-        self, api: httpx.Client, machine_token: str
+        self, api: httpx.Client, machine_token: str, subject: str
     ) -> None:
         url = f"https://example.com/integration/{secrets.token_hex(8)}"
         response = api.post(
@@ -169,7 +193,7 @@ class TestAnEndToEndSubmission:
         )
         assert stored.returncode == 0, stored.stderr
         assert "queued" in stored.stdout
-        assert SUBJECT in stored.stdout
+        assert subject in stored.stdout
 
     def test_the_submission_is_audited_in_postgres(
         self, api: httpx.Client, machine_token: str
@@ -278,7 +302,7 @@ class TestTheJobReachesRedisCarryingNoIdentity:
         assert after == before + 1
 
     def test_the_stored_payload_names_nobody(
-        self, api: httpx.Client, machine_token: str
+        self, api: httpx.Client, machine_token: str, subject: str
     ) -> None:
         """Read back out of Redis, which is where a compromised supervisor would
         read it from."""
@@ -291,7 +315,7 @@ class TestTheJobReachesRedisCarryingNoIdentity:
         assert body["submission_id"] in entries
         assert url in entries
 
-        for marker in (SUBJECT, "tenant", "identity", "device", "session", "default"):
+        for marker in (subject, "tenant", "identity", "device", "session", "default"):
             assert marker not in entries, f"the job payload leaked {marker!r}"
 
     def test_the_payload_fields_are_exactly_the_declared_set(

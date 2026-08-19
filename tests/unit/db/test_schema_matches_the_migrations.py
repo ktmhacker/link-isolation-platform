@@ -154,11 +154,34 @@ class TestTheApplicationRoleHoldsNoDelete:
                     continue
                 assert "CREATE" not in upper.split("ON", 1)[0]
 
-    def test_the_app_role_is_given_a_login_by_the_init_script(self) -> None:
+    def test_the_app_role_is_given_a_login_by_the_first_migration(self) -> None:
         """Until M3 the API connected as the database owner, so every grant in
         001 applied to a role it was not using: correct migration, unprotected
         system. The role has to be able to log in for any of it to matter.
         """
-        script = (MIGRATIONS / "000_app_role.sh").read_text(encoding="utf-8")
-        assert "ALTER ROLE ilip_app WITH LOGIN PASSWORD" in script
+        script = (MIGRATIONS / "000_app_role.sql").read_text(encoding="utf-8")
+        assert "ALTER ROLE ilip_app WITH LOGIN PASSWORD :'app_password'" in script
         assert "REVOKE CREATE ON SCHEMA public FROM ilip_app" in script
+
+    def test_the_password_is_a_psql_variable_not_interpolated_text(self) -> None:
+        """Interpolating it into the SQL would put the credential into the file,
+        into the shell's argv, and into whatever logs the statement."""
+        script = (MIGRATIONS / "000_app_role.sql").read_text(encoding="utf-8")
+        assert "PASSWORD '" not in script
+
+    def test_nothing_is_mounted_into_the_image_init_hook(self) -> None:
+        """The idiomatic arrangement, and one this repository cannot use: a bind
+        mount carries the host's file modes, git tracks only the executable bit,
+        and a checkout whose umask produced 0770 gives a container that reports
+        `Permission denied` and never becomes healthy. `make migrate` is the
+        single path instead.
+        """
+        compose = (MIGRATIONS.parent / "compose" / "docker-compose.yml").read_text(
+            encoding="utf-8"
+        )
+        active = [
+            line
+            for line in compose.splitlines()
+            if "docker-entrypoint-initdb.d" in line and not line.lstrip().startswith("#")
+        ]
+        assert not active, f"an init-hook mount is active: {active}"

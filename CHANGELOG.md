@@ -9,7 +9,7 @@ Entries are appended at the end of every session and at every milestone completi
 
 ## 2026-08-19 — M3: intake API, queue, and abuse controls; real persistence
 
-**Milestone 3 is feature-complete.** Delivers SR-API-01 to SR-API-10 and replaces
+**Milestone 3 is complete.** Delivers SR-API-01 to SR-API-10 and replaces
 `ilip.api.state.Store` — the in-memory stand-in M2 labelled as one — with Postgres, a
 SQLAlchemy Core data-access layer, and Redis Streams. The M2 rules did not change; only the
 container they were held in.
@@ -138,10 +138,42 @@ calls detect-secrets an always-runnable control, but four pre-existing lines —
 two comments in `.gitleaks.toml` — were allowlisted for gitleaks only. Marked with the pragma both
 engines honour, so the gate is green whichever one is installed.
 
-Fast gate: **896 passed, 12 skipped, 1 xfailed** (was 635/10/1). Integration: **not run** — the Docker
-daemon is stopped on this machine, so the 24 new Compose-backed assertions in
-`tests/integration/test_m3_intake.py` are written and collected but unverified. They are the only part
-of M3 not yet demonstrated, and the milestone is not done until they are green.
+### What the Compose-backed run then found
+
+The integration suite could not be run when the code above was written — the Docker daemon was
+stopped. Run afterwards, it surfaced three more defects, all in the deployment and the harness rather
+than in the application:
+
+**Postgres would not start.** `deploy/sql` was mounted into the image's
+`/docker-entrypoint-initdb.d`, which is the idiomatic arrangement and does not survive this
+repository: a bind mount carries the *host's* file modes, git tracks only the executable bit, and this
+checkout's directory is `0770`, so the container's unprivileged postgres user gets
+`Permission denied` on the directory and the container never becomes healthy. Whether the database
+starts would have depended on the umask of whoever cloned the repo. The mount is gone;
+`000_app_role.sh` is now `000_app_role.sql`, and `make migrate` — reading the files from the host,
+where they are readable by definition — is the single path by which schema reaches the database. It
+runs as the owner, which is the only role that may create anything, and `make test-integration` calls
+it between bringing the stack up and testing.
+
+**Two M1 log assertions had been running on borrowed environment.** Both invoked
+`docker compose logs` without `--env-file`. Compose resolves `.env` relative to the *project*
+directory, which defaults to the compose file's own directory rather than the repository root, so the
+command failed on interpolation and returned empty output — which reads to the caller as "the log said
+nothing" rather than "the command did not run". Worse,
+`test_container_logs_contain_no_credentials` skipped itself unless somebody had exported
+`POSTGRES_PASSWORD`, so the one assertion that the deployment does not leak its own database password
+was conditional on an export nobody performs. It now reads `.env` directly, always runs, and covers
+all four of the stack's credentials rather than one.
+
+**The M3 integration module was not repeatable inside its own window.** Every run used one token
+subject, and the rate-limit key *is* the subject id — so a second run within sixty seconds exhausted a
+budget the first run had spent, and seven tests failed for a reason that had nothing to do with what
+they assert. The subject is now random per run, and the module clears the limiter before it starts. A
+suite that only passes when it has not been run recently is a suite nobody trusts.
+
+Fast gate: **896 passed, 12 skipped, 1 xfailed** (was 635/10/1).
+Integration: **56 passed, 0 skipped** (was 28 passed, 1 skipped), from a clean `down -v` through
+`make test-integration`, and green on an immediate second run.
 
 **Created**
 
@@ -159,7 +191,7 @@ of M3 not yet demonstrated, and the milestone is not done until they are green.
 - `src/ilip/api/schemas.py`
 - `src/ilip/api/routes/submissions.py`
 - `scripts/check_sql.py`
-- `deploy/sql/000_app_role.sh`
+- `deploy/sql/000_app_role.sql`
 - `deploy/sql/002_core_schema.sql`
 - `tests/unit/db/test_sr_api_03_data_access_layer.py`
 - `tests/unit/db/test_schema_matches_the_migrations.py`
@@ -179,13 +211,15 @@ of M3 not yet demonstrated, and the milestone is not done until they are green.
 - `src/ilip/api/routes/identity.py` — async, repository-backed, explicit request models
 - `src/ilip/core/config.py` — intake limits, pool sizing, tenancy; production refuses a SQLite DSN
 - `deploy/sql/001_audit_append_only.sql` — the primary key is per tenant
-- `deploy/compose/docker-compose.yml` — the API connects as `ilip_app`; schema applied at initdb
+- `deploy/compose/docker-compose.yml` — the API connects as `ilip_app`
 - `scripts/gen_dev_env.py`, `.env.example`, `Makefile` (`make sql`, `make migrate`), `pyproject.toml`
 - `tests/conftest.py` — a real database per test, seeded through the real repositories
 - `tests/unit/api/test_route_authorization.py` — rewritten against storage; the enumeration fixed
 - `tests/unit/test_api_health.py` — the unauthenticated surface, with intake in it
 - `tests/unit/audit/test_sr_aud_03_db_grants.py` — the per-tenant primary key
-- `tests/integration/conftest.py` — shared `psql` and `redis_cli` helpers
+- `tests/integration/conftest.py` — shared `psql`, `redis_cli`, `compose_logs` and `env_value` helpers
+- `tests/integration/test_stage1_stack.py` — the log assertions read `.env` instead of the ambient
+  environment, so the SR-OBS-05 credential check runs rather than skipping
 - `.gitleaks.toml`, `tests/security/test_sr_sc_06_secret_scanning.py`,
   `tests/unit/identity/test_local_auth_argon2.py`, `tests/unit/identity/test_sr_id_05_devices.py` —
   fallback-engine allowlist parity

@@ -39,12 +39,13 @@ services:
     networks: [control]
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      # Schema and grants, applied by the entrypoint on first initialisation and
-      # as the database *owner* — which is the only role that may create them.
-      # The application connects as `ilip_app`, which holds no CREATE and no
-      # DELETE, so it cannot undo any of it. `make migrate` re-applies these to
-      # a volume that already exists.
-      - ../sql:/docker-entrypoint-initdb.d:ro
+      # deploy/sql is deliberately NOT mounted into /docker-entrypoint-initdb.d.
+      # A bind mount carries the host's file modes, git tracks only the
+      # executable bit, and a checkout whose umask produced 0770 on the
+      # directory is one the container's unprivileged postgres user cannot read
+      # — the container reports `Permission denied` and never becomes healthy.
+      # `make migrate` applies the same files, as the same owner, from the host
+      # where they are readable by definition.
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
