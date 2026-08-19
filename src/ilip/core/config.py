@@ -190,13 +190,19 @@ class Settings(BaseSettings):
 
     #: Header used to propagate the trace ID (SR-OBS-01).
     trace_header: str = "X-Trace-Id"
-    #: Whether to adopt a caller-supplied trace ID.
+    #: Whether to adopt a caller-supplied trace ID as *this deployment's*
+    #: correlation id.
     #:
-    #: Defaults to False: on the intake path the caller is an endpoint agent
-    #: relaying an attacker-influenced click, so an inbound header is
-    #: attacker-controllable and would allow log-correlation poisoning. M3
-    #: enables it for authenticated callers, still subject to strict format
-    #: validation.
+    #: Stays False. On the intake path the caller is an endpoint agent relaying
+    #: an attacker-influenced click, so an inbound header is
+    #: attacker-controllable: adopting it lets a submitter choose which existing
+    #: investigation their traffic appears inside, or collide every request onto
+    #: one id and make the log unsearchable.
+    #:
+    #: M3 was planned to enable this for authenticated callers. It records the
+    #: claim instead — `submission.client_trace_id` — the same treatment the
+    #: endpoint's claimed clock gets in `ilip.audit.events`. The client can
+    #: correlate its own logs with ours; it cannot choose our correlation id.
     trust_inbound_trace_header: bool = False
 
     # ---- Infrastructure (optional: absence means "not ready", never "crash") -------
@@ -221,6 +227,62 @@ class Settings(BaseSettings):
     oidc_issuer: str | None = None
     oidc_client_id: str | None = None
     oidc_client_secret: SecretStr | None = None
+
+    # ---- Tenancy (D-01: single-tenant per deployment) -----------------------------
+    #: Present throughout for future use. One deployment serves one tenant, so
+    #: this is configuration rather than a value read off a request — a
+    #: request-supplied tenant is a request-supplied authorisation scope.
+    tenant_id: str = "default"
+
+    # ---- Database ------------------------------------------------------------------
+    #: Small and bounded. The API is stateless and scales out; a large
+    #: per-replica pool multiplies into a connection count Postgres refuses,
+    #: and that failure arrives as intermittent 500s under exactly the load
+    #: the extra connections were meant to serve.
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_pool_max_overflow: int = Field(default=5, ge=0, le=50)
+
+    #: Redis carries the rate-limit counters and the job queue, both on the
+    #: request path. A slow Redis must become a fast 503, not a hung request.
+    redis_timeout_seconds: float = Field(default=2.0, gt=0, le=30)
+
+    # ---- Intake limits (SR-API-06, SR-API-07, SR-API-08) ---------------------------
+    #: SR-API-08. A submission is a URL and a little context; 64 KiB is roughly
+    #: thirty times the largest legitimate body and still small enough that a
+    #: flood of maximum-size requests cannot exhaust memory.
+    max_request_body_bytes: int = Field(default=64 * 1024, ge=1024, le=8 * 1024 * 1024)
+    #: SR-API-08. See `ilip.intake.urls.DEFAULT_MAX_URL_LENGTH`.
+    max_url_length: int = Field(default=2048, ge=64, le=8192)
+
+    #: SR-API-06. Three scopes because they are three different abuses — see
+    #: `ilip.intake.limits`. The per-user default allows a burst of genuine
+    #: clicking without allowing an automated flood.
+    rate_limit_user_per_minute: int = Field(default=30, ge=1, le=100_000)
+    rate_limit_device_per_minute: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_tenant_per_minute: int = Field(default=600, ge=1, le=1_000_000)
+
+    #: SR-API-06, last clause. A statement about the sandbox fleet, not about
+    #: any submitter: it is the number of browsers that may be running at once.
+    detonation_concurrency_cap: int = Field(default=8, ge=1, le=1000)
+
+    #: SR-API-07. Beyond this backlog, intake returns 429 with `Retry-After`
+    #: rather than accepting work the fleet has no prospect of draining.
+    queue_max_depth: int = Field(default=500, ge=1, le=1_000_000)
+
+    #: Redis Streams names. The supervisor (M5) reads the same two.
+    queue_stream: str = "ilip:jobs"
+    queue_consumer_group: str = "ilip-supervisors"
+
+    #: How long a detonated URL answers later submissions of the same URL.
+    #: Fifteen minutes is short enough that a page which turns hostile after
+    #: being served benign content is re-examined quickly, and long enough to
+    #: absorb a department all clicking one phishing mail at once.
+    dedup_window_seconds: int = Field(default=900, ge=0, le=86_400)
+
+    #: SR-API-09. Long enough to cover a client retrying across a restart,
+    #: short enough that the key table is not a permanent record of every
+    #: request ever made.
+    idempotency_ttl_seconds: int = Field(default=86_400, ge=60, le=2_592_000)
 
     # ---- Audit --------------------------------------------------------------------
     #: SR-AUD-04. The documented default is 365 days (SPEC.md §10). The floor is
@@ -252,6 +314,15 @@ class Settings(BaseSettings):
             problems.append("ILIP_DEBUG must be false outside dev/test")
         if self.log_format is LogFormat.console:
             problems.append("ILIP_LOG_FORMAT must be 'json' outside dev/test")
+        if (
+            self.postgres_dsn is not None
+            and self.postgres_dsn.get_secret_value().strip().startswith("sqlite")
+        ):
+            # SQLite is the unit suite's database. It has no roles, so the
+            # append-only grant that makes SR-AUD-03 real does not exist there,
+            # and a deployment that reached production on it would have an audit
+            # log the application itself could rewrite.
+            problems.append("ILIP_POSTGRES_DSN must not be a SQLite URL outside dev/test")
         if problems:
             raise ValueError("; ".join(problems))
         return self

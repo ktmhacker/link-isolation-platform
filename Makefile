@@ -105,14 +105,18 @@ secrets: ## Secret scan the working tree (SR-SC-06)
 pins: ## Verify every dependency is pinned with hashes (SR-SC-01)
 	$(PY) scripts/check_pinned.py requirements/base.txt requirements/dev.txt
 
+.PHONY: sql
+sql: ## Verify no SQL is built from strings (SR-API-02)
+	$(PY) scripts/check_sql.py src scripts
+
 .PHONY: check-images
 check-images: ## Verify container base images carry no floating tags (SR-SC-02)
 	$(PY) scripts/check_images.py
 
 .PHONY: test
-test: lint types unit secrets pins check-images ## Fast local gate (pre-commit)
+test: lint types unit secrets pins sql check-images ## Fast local gate (pre-commit)
 	@echo ""
-	@echo "  fast gate passed — lint, types, unit+security, secrets, pins, images"
+	@echo "  fast gate passed — lint, types, unit+security, secrets, pins, sql, images"
 
 # ---------------------------------------------------------------------------
 # The Docker loop
@@ -130,6 +134,19 @@ compose-down: ## Tear the stack down, including volumes
 .PHONY: compose-logs
 compose-logs: ## Follow stack logs
 	$(COMPOSE) --env-file .env logs -f
+
+.PHONY: migrate
+migrate: ## Apply deploy/sql to a running stack, as the database owner
+	@# The entrypoint applies these automatically on a *fresh* volume. This is
+	@# the upgrade path for a volume that already exists — the same files, run
+	@# by the same role, so the two paths cannot diverge.
+	@for file in deploy/sql/*.sql; do \
+	  echo "applying $$file"; \
+	  $(COMPOSE) --env-file .env exec -T postgres sh -c \
+	    'PGPASSWORD="$$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' \
+	    < "$$file" >/dev/null || exit 1; \
+	done
+	@echo "schema applied"
 
 .PHONY: test-integration
 test-integration: ## Compose-backed end-to-end tests

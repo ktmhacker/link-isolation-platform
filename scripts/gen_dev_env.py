@@ -36,6 +36,11 @@ def main() -> int:
         "POSTGRES_USER=ilip",
         "POSTGRES_DB=ilip",
         f"POSTGRES_PASSWORD={token()}",
+        # The role the API actually connects as. Separate from the owner's
+        # password because that separation is the whole point: `ilip_app` holds
+        # no CREATE and no DELETE, so a compromise of the application cannot
+        # rewrite the audit log or drop the trigger that protects it.
+        f"POSTGRES_APP_PASSWORD={token()}",
         f"REDIS_PASSWORD={token()}",
         "MINIO_ROOT_USER=ilip-local",
         f"MINIO_ROOT_PASSWORD={token()}",

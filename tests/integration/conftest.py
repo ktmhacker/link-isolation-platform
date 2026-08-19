@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -79,3 +80,58 @@ def docker_inspect(kind: str, name: str) -> dict[str, Any]:
     payload = json.loads(result.stdout)
     assert isinstance(payload, list) and payload
     return dict(payload[0])
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COMPOSE_FILE = REPO_ROOT / "deploy" / "compose" / "docker-compose.yml"
+
+
+def compose_exec(
+    service: str, command: str, *, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a shell command inside a compose service.
+
+    Credentials are expanded by a shell *inside* the container, from the
+    environment Compose already set there. Interpolating them from the host
+    would put a password into an argv visible in `ps`.
+    """
+    return subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(COMPOSE_FILE),
+            "--env-file",
+            str(REPO_ROOT / ".env"),
+            "exec",
+            "-T",
+            service,
+            "sh",
+            "-c",
+            command,
+        ],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+#: As the database owner unless `role` names another. `SET ROLE` rather than a
+#: separate connection: it drops to that role's privileges for the session,
+#: which is what the API's own connection has.
+_PSQL = (
+    'PGPASSWORD="$POSTGRES_PASSWORD" '
+    'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+)
+
+
+def psql(sql: str, *, role: str | None = None) -> subprocess.CompletedProcess[str]:
+    if role:
+        sql = f"SET ROLE {role};\n{sql}"
+    return compose_exec("postgres", _PSQL, stdin=sql)
+
+
+def redis_cli(command: str) -> subprocess.CompletedProcess[str]:
+    """Run redis-cli inside the redis container, authenticating from its own env."""
+    return compose_exec("redis", f'redis-cli --no-auth-warning -a "$REDIS_PASSWORD" {command}')

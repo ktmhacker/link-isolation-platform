@@ -25,8 +25,13 @@
 
 BEGIN;
 
+-- The primary key is (tenant_id, seq), not seq alone. The hash chain is per
+-- tenant — each starts at sequence 0 with the genesis prev_hash — so a global
+-- sequence would make the second tenant's first entry collide with the first
+-- tenant's. Single-tenant deployments (D-01) never reach that, which is exactly
+-- why it has to be right in the schema rather than in practice.
 CREATE TABLE IF NOT EXISTS audit_event (
-    seq               BIGINT      PRIMARY KEY,
+    seq               BIGINT      NOT NULL,
     tenant_id         TEXT        NOT NULL,
     actor_type        TEXT        NOT NULL CHECK (actor_type IN ('user', 'machine', 'system')),
     actor_id          TEXT        NOT NULL,
@@ -40,7 +45,12 @@ CREATE TABLE IF NOT EXISTS audit_event (
     at                TIMESTAMPTZ NOT NULL,
     metadata          JSONB       NOT NULL DEFAULT '{}'::jsonb,
     prev_hash         CHAR(64)    NOT NULL,
-    entry_hash        CHAR(64)    NOT NULL UNIQUE
+    entry_hash        CHAR(64)    NOT NULL,
+    PRIMARY KEY (tenant_id, seq),
+    -- Global rather than per tenant: the hash covers the tenant id, so two
+    -- tenants cannot legitimately produce the same one, and a collision across
+    -- them would mean the encoding is not injective.
+    CONSTRAINT audit_event_entry_hash_unique UNIQUE (entry_hash)
 );
 
 -- The queries an investigation actually runs: everything a principal did, and

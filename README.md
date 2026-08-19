@@ -18,21 +18,31 @@ non-goals list.
 
 ## Status
 
-**Milestone 1 — Foundations & security rails.** What exists today:
+**Milestones 1 to 3 — foundations, identity, intake.** What exists today:
 
 | Delivered | Where |
 |---|---|
 | Config loader where every secret is optional | `src/ilip/core/config.py` |
 | Structured logging with trace IDs and a secret scrubber | `src/ilip/core/logging.py`, `src/ilip/core/trace.py` |
 | Health / readiness / version endpoints | `src/ilip/api/routes/health.py` |
-| Compose skeleton: Postgres, Redis, MinIO, API | `deploy/compose/docker-compose.yml` |
+| OIDC + PKCE, Argon2id local auth, server-side sessions | `src/ilip/identity/` |
+| RBAC matrix, machine tokens, durable device identity | `src/ilip/identity/rbac.py`, `tokens.py`, `devices.py` |
+| Hash-chained, append-only audit log | `src/ilip/audit/`, `deploy/sql/001_audit_append_only.sql` |
+| Persistence: the single data-access layer and the schema | `src/ilip/db/`, `deploy/sql/002_core_schema.sql` |
+| Submission intake, canonicalisation, dedup, idempotency | `src/ilip/api/routes/submissions.py`, `src/ilip/intake/` |
+| Rate limits, concurrency cap, queue-depth backpressure | `src/ilip/intake/limits.py`, `queue.py` |
+| Compose stack: Postgres, Redis, MinIO, API | `deploy/compose/docker-compose.yml` |
 | Hash-pinned dependencies + supply-chain gates | `requirements/`, `scripts/` |
 | CI: lint, types, tests, secret scan, SBOM, image scan, integration | `.github/workflows/ci.yml` |
 
-There is **no submission endpoint yet**. Intake arrives in M3 together with
-authentication — a placeholder route would be an unauthenticated submission
-endpoint for as long as it existed, and `tests/unit/test_api_health.py` asserts
-that no such route is present.
+`POST /v1/submissions` is the **only** intake path, and authentication is mandatory
+on it in every profile (SR-API-01). Nothing detonates yet: the job is enqueued and
+waits for the supervisor, which arrives in M5 — after the egress boundary it will
+run behind is built and proven in M4.
+
+The API connects to Postgres as `ilip_app`, a role that holds no `CREATE` and no
+`DELETE`. That is what makes the append-only audit log a control rather than a
+convention; see `deploy/sql/000_app_role.sh`.
 
 Known gaps are listed at the bottom of this file rather than left implicit.
 
@@ -42,9 +52,10 @@ Known gaps are listed at the bottom of this file rather than left implicit.
 
 ```bash
 make install          # venv + hash-verified dependencies
-make test             # the fast gate: lint, types, unit+security, secrets, pins
+make test             # the fast gate: lint, types, unit+security, secrets, pins, sql
 make dev-env          # generate .env with randomised local credentials
 make compose-up       # bring the Stage-1 stack up
+make migrate          # re-apply deploy/sql to a volume that already exists
 curl -s localhost:8000/readyz | jq
 make test-integration # Compose-backed end-to-end + hardening assertions
 ```

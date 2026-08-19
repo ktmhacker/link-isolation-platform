@@ -121,8 +121,26 @@ class TestTheSchemaSupportsTheChain:
 
     def test_entry_hash_is_unique(self, sql: str) -> None:
         """Two rows with the same hash would make the chain ambiguous at that
-        point, which is exactly what a forged insert wants."""
-        assert re.search(r"entry_hash\s+CHAR\(64\)\s+NOT NULL\s+UNIQUE", sql, re.IGNORECASE)
+        point, which is exactly what a forged insert wants.
+
+        Matched on the constraint rather than on the column's inline modifier:
+        M3 moved it to a named table constraint when the primary key became
+        composite, and a test that only recognises one spelling of a control is
+        a test that fails when the control is refactored and passes when it is
+        removed.
+        """
+        assert re.search(
+            r"entry_hash\s+CHAR\(64\)\s+NOT NULL\s+UNIQUE"
+            r"|UNIQUE\s*\(\s*entry_hash\s*\)",
+            sql,
+            re.IGNORECASE,
+        )
+
+    def test_the_primary_key_is_per_tenant(self, sql: str) -> None:
+        """The chain is per tenant and each starts at sequence 0, so a global
+        `seq` primary key collides the moment a second tenant writes its first
+        entry — found by the two-tenant isolation suite in M3."""
+        assert re.search(r"PRIMARY KEY\s*\(\s*tenant_id\s*,\s*seq\s*\)", sql, re.IGNORECASE)
 
     def test_the_actor_and_outcome_columns_are_constrained(self, sql: str) -> None:
         assert "CHECK (actor_type IN ('user', 'machine', 'system'))" in sql

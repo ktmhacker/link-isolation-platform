@@ -24,7 +24,7 @@ from ilip.identity.passwords import (
 
 pytestmark = pytest.mark.security
 
-GOOD_PASSWORD = "correct horse battery staple"
+GOOD_PASSWORD = "correct horse battery staple"  # pragma: allowlist secret - a fixture
 
 
 class TestAnalystModeOnly:

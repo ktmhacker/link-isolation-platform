@@ -50,7 +50,12 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Tests deliberately construct fake credentials and poke at private internals.
-"tests/**" = ["S105", "S106", "S108", "S603", "S607", "SLF001"]
+#
+# S608 (string-built SQL) is allowed only here: the integration suite seeds rows
+# and plays the attacker with psql on purpose, and `scripts/check_sql.py` — the
+# SR-API-02 gate — scans `src` and `scripts`, never `tests`. Application code has
+# no such exemption.
+"tests/**" = ["S105", "S106", "S108", "S603", "S607", "S608", "SLF001"]
 # The supply-chain scripts are CLIs; printing is their output channel.
 "scripts/**" = ["T20"]
 

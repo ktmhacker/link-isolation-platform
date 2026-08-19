@@ -32,9 +32,9 @@ tags = ["aws", "ilip"]
 
 [[rules]]
 id = "ilip-postgres-dsn-with-password"
-description = "Postgres DSN containing an inline password"
+description = "Postgres DSN containing an inline password"  # pragma: allowlist secret
 # The group is non-capturing on purpose. As `postgres(ql)?://` this rule
-# reported group 1 as the finding's secret, so every hit read "secret: ql" --
+# reported group 1 as the finding's secret, so every hit read "secret: ql" --  # pragma: allowlist secret - prose about a finding, not one
 # useless to whoever is triaging, and worse, gitleaks matches allowlist regexes
 # against the reported secret. The `CHANGE_ME` entry below could therefore never
 # suppress a placeholder DSN, because the string it was tested against was "ql".
@@ -80,8 +80,8 @@ paths = [
 # Placeholder markers are matched against the whole source line rather than
 # against the matched secret. A marker's job is to say "the credential-shaped
 # thing on this line is a stand-in", and it usually sits next to the match
-# instead of inside it -- `postgresql://ilip:CHANGE_ME@host` reports only
-# `postgresql://ilip:CHANGE_ME@` as the secret, but `POSTGRES_PASSWORD` markers
+# instead of inside it -- `postgresql://ilip:CHANGE_ME@host` reports only  # pragma: allowlist secret - a placeholder, quoted in prose
+# `postgresql://ilip:CHANGE_ME@` as the secret, but `POSTGRES_PASSWORD` markers  # pragma: allowlist secret - a placeholder, quoted in prose
 # elsewhere on a line would fall outside the match entirely.
 regexTarget = "line"
 regexes = [

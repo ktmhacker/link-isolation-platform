@@ -171,6 +171,11 @@ class TestAttackSurface:
         M2 stage 3 added authenticated routes, so this no longer asserts the
         whole schema — it asserts that everything outside the health trio
         demands a credential, which is what the requirement is actually about.
+
+        M3 added intake, and with it the case this now also pins: the app under
+        test has *no database configured*, and every authenticated route still
+        answers 401 rather than 503. A 503 to a caller who presented nothing
+        would make each of these routes a health probe for the database.
         """
         client = TestClient(create_app(make_settings(environment="dev")))
         schema = client.get("/openapi.json").json()
@@ -183,7 +188,8 @@ class TestAttackSurface:
                 assert methods == {"GET"}, f"{path} is public and not read-only: {methods}"
                 continue
             for method in operations:
-                response = client.request(method.upper(), path.replace("{device_id}", "x"))
+                concrete = path.replace("{device_id}", "x").replace("{submission_id}", "x")
+                response = client.request(method.upper(), concrete)
                 assert response.status_code == 401, (
                     f"{method.upper()} {path} answered {response.status_code} "
                     "without a credential"
@@ -193,8 +199,22 @@ class TestAttackSurface:
         "path",
         ["/submissions", "/api/v1/submissions", "/submit", "/api/v1/submit", "/analyze"],
     )
-    def test_plausible_intake_paths_do_not_exist(self, client: TestClient, path: str) -> None:
+    def test_there_is_exactly_one_intake_path(self, client: TestClient, path: str) -> None:
+        """M3 added `POST /v1/submissions`, and only that.
+
+        The list is the set of paths a client — or a scanner — would guess.
+        Each one 404s, so there is no convenience alias that could pick up a
+        different dependency chain from the authenticated route. SR-API-01 is a
+        statement about *every* submission path, and the cheapest way to keep it
+        true is for there to be one.
+        """
         assert client.post(path, json={"url": "https://example.invalid"}).status_code == 404
+
+    def test_the_one_intake_path_demands_a_credential(self, client: TestClient) -> None:
+        assert (
+            client.post("/v1/submissions", json={"url": "https://example.invalid"}).status_code
+            == 401
+        )
 
     def test_openapi_and_docs_are_disabled_outside_dev(self) -> None:
         client = TestClient(create_app(make_settings(environment="production")))

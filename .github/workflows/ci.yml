@@ -65,6 +65,9 @@ jobs:
       - name: Verify base-image pinning (SR-SC-02)
         run: python scripts/check_images.py
 
+      - name: Verify no string-built SQL (SR-API-02)
+        run: python scripts/check_sql.py src scripts
+
       - name: Lint
         run: |
           ruff check src tests scripts

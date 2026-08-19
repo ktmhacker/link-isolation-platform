@@ -1,41 +1,45 @@
-"""The M2 authenticated surface: sessions, devices, the timeline, audit.
+"""The authenticated identity surface: sessions, devices, the timeline, audit.
 
 Every route here declares exactly one permission through :func:`require`, and
 every state change writes an audit entry before returning. The pairing is the
 point: an endpoint that mutates without auditing is a gap in SR-AUD-01, and one
-that audits without authorising is a gap in §8.2.
+that authorises without auditing is a gap in §8.2.
 
-Submission intake is still absent, deliberately — it is M3, and a placeholder
-route would be an unauthenticated intake path the moment it existed.
+M2 wrote these against an in-process store and ``dict[str, Any]`` bodies. M3
+replaces both: storage is :class:`ilip.db.repositories.Repositories`, so the
+tenant filter is structural, and every body is a declared model with unknown
+fields rejected (SR-API-04).
 """
 
 from __future__ import annotations
 
+import secrets
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from ilip.api.deps import (
     SESSION_COOKIE,
-    StoreDep,
+    Caller,
+    ReposDep,
     now,
     require,
     trace_id,
 )
-from ilip.audit.chain import AuditAction, AuditOutcome, ChainIntegrityError, verify_chain
-from ilip.identity.device_sessions import (
-    LogonType,
-    open_device_session,
-    sessions_for_device,
-    users_on_device,
+from ilip.api.schemas import (
+    AllowlistChangeRequest,
+    AllowlistProposalRequest,
+    EnrollDeviceRequest,
+    RecordLogonRequest,
 )
+from ilip.audit.chain import AuditAction, ChainIntegrityError, verify_chain
+from ilip.identity.device_sessions import open_device_session, users_on_device
 from ilip.identity.devices import (
     DeviceIdentifiers,
     EnrollmentError,
     enroll_device,
 )
-from ilip.identity.rbac import Permission, Principal
-from ilip.identity.sessions import revoke_session
+from ilip.identity.rbac import Permission
 
 router = APIRouter(tags=["identity"])
 
@@ -45,7 +49,7 @@ router = APIRouter(tags=["identity"])
 
 @router.get("/session", summary="Who am I")
 async def read_own_session(
-    principal: Annotated[Principal, Depends(require(Permission.session_read_self))],
+    caller: Annotated[Caller, Depends(require(Permission.session_read_self))],
 ) -> dict[str, Any]:
     """The caller's own identity, and nothing about anyone else's.
 
@@ -53,6 +57,7 @@ async def read_own_session(
     able to discover what its token can do without trial and error; a human's
     permissions come from their role and are not enumerated here.
     """
+    principal = caller.principal
     return {
         "subject_id": principal.subject_id,
         "role": principal.role.value,
@@ -65,27 +70,23 @@ async def read_own_session(
 @router.post("/session/logout", summary="Log out server-side")
 async def logout(
     response: Response,
-    principal: Annotated[Principal, Depends(require(Permission.session_logout))],
-    store: StoreDep,
+    caller: Annotated[Caller, Depends(require(Permission.session_logout))],
+    repos: ReposDep,
 ) -> dict[str, str]:
     """Revoke the session in storage, then ask the client to drop the cookie.
 
     In that order. Clearing the cookie first and failing to revoke would leave a
     live credential in the hands of anyone who had copied it.
     """
-    revoked = 0
-    for key, session in list(store.sessions.items()):
-        if session.subject_id == principal.subject_id and not session.is_revoked:
-            store.sessions[key] = revoke_session(session, now=now())
-            revoked += 1
-
-    store.write_audit(
-        principal=principal,
+    at = now()
+    revoked = await repos.revoke_sessions_for_subject(caller.principal.subject_id, at=at)
+    await repos.append_audit(
+        principal=caller.principal,
         action=AuditAction.logout,
         target_type="session",
-        target_id=principal.subject_id,
+        target_id=caller.principal.subject_id,
         trace_id=trace_id(),
-        at=now(),
+        at=at,
         metadata={"sessions_revoked": str(revoked)},
     )
     response.delete_cookie(SESSION_COOKIE)
@@ -97,57 +98,63 @@ async def logout(
 
 @router.post("/devices/enroll", status_code=status.HTTP_201_CREATED, summary="Enrol a device")
 async def enroll(
-    payload: Annotated[dict[str, Any], Body()],
-    principal: Annotated[Principal, Depends(require(Permission.device_enroll))],
-    store: StoreDep,
+    payload: EnrollDeviceRequest,
+    caller: Annotated[Caller, Depends(require(Permission.device_enroll))],
+    repos: ReposDep,
 ) -> dict[str, Any]:
     """Enrol a device against an admin-issued or MDM-derived credential (SR-ID-05)."""
-    credential_id = str(payload.get("credential_id", ""))
-    credential = store.enrollment_credentials.get(credential_id)
+    at = now()
+    credential = await repos.get_enrollment_credential(payload.credential_id)
     if credential is None:
         # Same shape as a bad secret: whether a credential id exists is not
-        # something an caller should be able to probe.
+        # something a caller should be able to probe.
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "enrollment refused")
 
     identifiers = DeviceIdentifiers(
-        enrollment_id=payload.get("enrollment_id"),
-        machine_sid=payload.get("machine_sid"),
-        hardware_uuid=payload.get("hardware_uuid"),
-        serial=payload.get("serial"),
-        asset_tag=payload.get("asset_tag"),
-        hostname=payload.get("hostname"),
-        os_build=payload.get("os_build"),
+        enrollment_id=payload.enrollment_id,
+        machine_sid=payload.machine_sid,
+        hardware_uuid=payload.hardware_uuid,
+        serial=payload.serial,
+        asset_tag=payload.asset_tag,
+        hostname=payload.hostname,
+        os_build=payload.os_build,
     )
 
     try:
-        device, consumed = enroll_device(
-            presented_secret=str(payload.get("secret", "")),
+        device, _consumed = enroll_device(
+            presented_secret=payload.secret,
             credential=credential,
             identifiers=identifiers,
-            pubkey_fingerprint=str(payload.get("pubkey_fingerprint", "")),
-            now=now(),
+            pubkey_fingerprint=payload.pubkey_fingerprint,
+            now=at,
         )
     except EnrollmentError as exc:
-        store.write_audit(
-            principal=principal,
+        # Committed before the request raises. Without this the record of a
+        # refused enrollment would roll back with everything else, and a refused
+        # enrollment is one of the events most worth keeping.
+        await repos.record_refusal(
+            principal=caller.principal,
             action=AuditAction.device_enrolled,
-            outcome=AuditOutcome.failure,
             target_type="device",
-            target_id=credential_id,
+            target_id=payload.credential_id,
             trace_id=trace_id(),
-            at=now(),
+            at=at,
         )
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "enrollment refused") from exc
 
-    store.record_device(device)
-    store.enrollment_credentials[credential_id] = consumed
-    store.write_audit(
-        principal=principal,
+    # The credential is spent by an UPDATE whose predicate names the state it
+    # expects, so two enrollments racing on one credential cannot both win.
+    if not await repos.consume_enrollment_credential(payload.credential_id, at=at):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "enrollment refused")
+
+    await repos.insert_device(device)
+    await repos.append_audit(
+        principal=caller.principal,
         action=AuditAction.device_enrolled,
         target_type="device",
         target_id=device.device_id,
         trace_id=trace_id(),
-        at=now(),
+        at=at,
         metadata={"hostname": device.hostname or ""},
     )
     return {
@@ -160,10 +167,10 @@ async def enroll(
 @router.get("/devices/{device_id}", summary="Read a device")
 async def read_device(
     device_id: str,
-    principal: Annotated[Principal, Depends(require(Permission.device_read))],
-    store: StoreDep,
+    caller: Annotated[Caller, Depends(require(Permission.device_read))],
+    repos: ReposDep,
 ) -> dict[str, Any]:
-    device = store.devices_by_id.get(device_id)
+    device = await repos.get_device(device_id)
     if device is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such device")
     return {
@@ -184,8 +191,8 @@ async def read_device(
 @router.get("/devices/{device_id}/timeline", summary="Device-usage timeline")
 async def device_timeline(
     device_id: str,
-    principal: Annotated[Principal, Depends(require(Permission.device_timeline_read))],
-    store: StoreDep,
+    caller: Annotated[Caller, Depends(require(Permission.device_timeline_read))],
+    repos: ReposDep,
 ) -> dict[str, Any]:
     """Who used this device, and when (SR-ATTR-03).
 
@@ -193,13 +200,13 @@ async def device_timeline(
     never rewritten, so a query about last month is not affected by who is
     sitting at the machine today.
     """
-    if device_id not in store.devices_by_id:
+    if await repos.get_device(device_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such device")
 
-    sessions = sessions_for_device(device_id, store.device_sessions)
+    sessions = await repos.device_sessions_for(device_id)
     return {
         "device_id": device_id,
-        "users": users_on_device(device_id, store.device_sessions),
+        "users": users_on_device(device_id, sessions),
         "sessions": [
             {
                 "identity_id": s.identity_id,
@@ -220,20 +227,20 @@ async def device_timeline(
 )
 async def record_logon(
     device_id: str,
-    payload: Annotated[dict[str, Any], Body()],
-    principal: Annotated[Principal, Depends(require(Permission.device_enroll))],
-    store: StoreDep,
+    payload: RecordLogonRequest,
+    caller: Annotated[Caller, Depends(require(Permission.device_enroll))],
+    repos: ReposDep,
 ) -> dict[str, str]:
-    if device_id not in store.devices_by_id:
+    if await repos.get_device(device_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such device")
     session = open_device_session(
         device_id=device_id,
-        identity_id=str(payload.get("identity_id", "")),
-        logon_session_id=str(payload.get("logon_session_id", "")),
-        logon_type=LogonType(payload.get("logon_type", LogonType.interactive.value)),
+        identity_id=payload.identity_id,
+        logon_session_id=payload.logon_session_id,
+        logon_type=payload.logon_type,
         now=now(),
     )
-    store.device_sessions.append(session)
+    await repos.insert_device_session(session)
     return {"session_id": session.session_id}
 
 
@@ -242,14 +249,14 @@ async def record_logon(
 
 @router.get("/audit", summary="Read the audit log")
 async def read_audit(
-    principal: Annotated[Principal, Depends(require(Permission.audit_read))],
-    store: StoreDep,
+    caller: Annotated[Caller, Depends(require(Permission.audit_read))],
+    repos: ReposDep,
     limit: int = 100,
 ) -> dict[str, Any]:
-    entries = store.audit[-limit:]
+    entries = await repos.recent_audit_events(limit=max(1, min(limit, 1000)))
     return {
-        "head": store.audit_head(),
-        "count": len(store.audit),
+        "head": await repos.audit_head(),
+        "count": await repos.audit_count(),
         "entries": [
             {
                 "seq": e.seq,
@@ -271,19 +278,21 @@ async def read_audit(
 
 @router.get("/audit/verify", summary="Verify the hash chain")
 async def verify_audit(
-    principal: Annotated[Principal, Depends(require(Permission.audit_read))],
-    store: StoreDep,
+    caller: Annotated[Caller, Depends(require(Permission.audit_read))],
+    repos: ReposDep,
 ) -> dict[str, Any]:
     """Re-verify the chain on demand (SR-AUD-02).
 
     Exposed as an endpoint because tamper-evidence nobody checks is not
-    evidence. The scheduled verification job lands with the retention job.
+    evidence. Verification reads from sequence 0 — a run over the tail alone
+    would report a break at index 0 on a perfectly intact log.
     """
+    events = await repos.audit_events()
     try:
-        verify_chain(store.audit)
+        verify_chain(events)
     except ChainIntegrityError as exc:
         return {"intact": False, "broken_at": exc.index, "detail": str(exc)}
-    return {"intact": True, "entries": len(store.audit), "head": store.audit_head()}
+    return {"intact": True, "entries": len(events), "head": await repos.audit_head()}
 
 
 # ---- Allowlist ------------------------------------------------------------------
@@ -291,43 +300,53 @@ async def verify_audit(
 
 @router.post("/allowlist/proposals", status_code=status.HTTP_201_CREATED, summary="Propose")
 async def propose_allowlist_entry(
-    payload: Annotated[dict[str, Any], Body()],
-    principal: Annotated[Principal, Depends(require(Permission.allowlist_propose))],
-    store: StoreDep,
+    payload: AllowlistProposalRequest,
+    caller: Annotated[Caller, Depends(require(Permission.allowlist_propose))],
+    repos: ReposDep,
 ) -> dict[str, str]:
     """SPEC.md §8.2: analysts propose. The proposal is not the change."""
-    proposal = {
-        "value": str(payload.get("value", "")),
-        "reason": str(payload.get("reason", "")),
-        "proposed_by": principal.subject_id,
-    }
-    store.allowlist_proposals.append(proposal)
-    store.write_audit(
-        principal=principal,
+    at = now()
+    await repos.insert_allowlist_proposal(
+        proposal_id=f"prop_{secrets.token_hex(8)}",
+        entry_type=payload.entry_type,
+        value=payload.value,
+        reason=payload.reason,
+        proposed_by=caller.principal.subject_id,
+        at=at,
+    )
+    await repos.append_audit(
+        principal=caller.principal,
         action=AuditAction.allowlist_proposed,
         target_type="allowlist",
-        target_id=proposal["value"],
+        target_id=payload.value,
         trace_id=trace_id(),
-        at=now(),
+        at=at,
     )
-    return {"status": "proposed", "value": proposal["value"]}
+    return {"status": "proposed", "value": payload.value}
 
 
 @router.post("/allowlist", status_code=status.HTTP_201_CREATED, summary="Change the allowlist")
 async def change_allowlist(
-    payload: Annotated[dict[str, Any], Body()],
-    principal: Annotated[Principal, Depends(require(Permission.allowlist_change))],
-    store: StoreDep,
+    payload: AllowlistChangeRequest,
+    caller: Annotated[Caller, Depends(require(Permission.allowlist_change))],
+    repos: ReposDep,
 ) -> dict[str, str]:
     """Admin-only. The proposal queue is what an analyst reaches instead."""
-    entry = {"value": str(payload.get("value", "")), "approved_by": principal.subject_id}
-    store.allowlist.append(entry)
-    store.write_audit(
-        principal=principal,
+    at = now()
+    await repos.insert_allowlist_entry(
+        entry_id=f"allow_{secrets.token_hex(8)}",
+        entry_type=payload.entry_type,
+        value=payload.value,
+        reason=payload.reason,
+        created_by=caller.principal.subject_id,
+        at=at,
+    )
+    await repos.append_audit(
+        principal=caller.principal,
         action=AuditAction.allowlist_changed,
         target_type="allowlist",
-        target_id=entry["value"],
+        target_id=payload.value,
         trace_id=trace_id(),
-        at=now(),
+        at=at,
     )
-    return {"status": "changed", "value": entry["value"]}
+    return {"status": "changed", "value": payload.value}

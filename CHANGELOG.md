@@ -7,6 +7,196 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-19 — M3: intake API, queue, and abuse controls; real persistence
+
+**Milestone 3 is feature-complete.** Delivers SR-API-01 to SR-API-10 and replaces
+`ilip.api.state.Store` — the in-memory stand-in M2 labelled as one — with Postgres, a
+SQLAlchemy Core data-access layer, and Redis Streams. The M2 rules did not change; only the
+container they were held in.
+
+**The single data-access layer (SR-API-03).** `ilip.db.repositories.Repositories` is constructed
+*with* a tenant and writes that tenant into the `WHERE` clause itself. The tenant is not a parameter
+of the query methods, because a parameter is something a caller can pass the wrong value for, and
+"pass the tenant you were given" is the instruction that gets followed correctly nineteen times.
+Exactly two queries run before a tenant is known — the credential lookups — and they are module-level
+functions named so, each returning the tenant that then binds everything else. The isolation tests
+are behavioural rather than structural: two tenants are seeded with deliberately colliding device
+SIDs, URLs and idempotency keys, and neither can see the other. A test asserting that each method's
+compiled SQL mentions `tenant_id` would pass for a predicate comparing the column to itself.
+
+**Every statement is a Core construct (SR-API-02).** `scripts/check_sql.py` is the static gate the
+requirement names: it refuses `text()` with anything but a literal, `execute()` with a computed
+string, and any SQL-shaped literal assembled with an f-string, `%`, `+` or `.format()`. It refuses
+the *shape* rather than judging each case, because injection does not arrive as a deliberate
+concatenation — it arrives as an f-string in a filter that "only ever takes an enum", six months
+before somebody routes a query parameter into that enum. Six planted cases prove it fires and four
+clean ones prove it does not fire on the supported patterns; a gate that refuses correct code gets
+suppressed, and a suppressed gate protects nothing.
+
+**URL canonicalisation.** One spelling per resource, because every alternative spelling is a fresh
+detonation, a fresh dedup entry, and a fresh URL for a caller trying to outrun the rate limiter.
+Case, default ports, dot segments, percent-encoding, trailing host dots, IDN, and the non-dotted-quad
+IPv4 forms (`2130706433`, `0177.0.0.1`, `0x7f.0.0.1`, `127.1`) all fold together; `%2F` deliberately
+does not, since decoding a reserved delimiter changes which resource is named. Userinfo is neither
+accepted nor rejected but **stripped and flagged**: `https://paypal.com@evil.tld` is exactly the
+deception this platform exists to analyse, so refusing it would blind the product to its own use
+case — while the userinfo half may also be a real credential, which must not reach the detonation
+zone or a log line. The malformed corpus found one crash, now fixed: a lone surrogate reached the
+percent-encoder and raised `UnicodeEncodeError` from inside canonicalisation.
+
+**Dedup suppresses the detonation, never the record.** Twenty people click one phishing mail: twenty
+attributable submissions, one detonation, nineteen rows carrying `dedup_of`. Collapsing them would
+save a row and lose the answer to "who else clicked this", which is the first question an incident
+responder asks. Dedup is charged against the rate limit like any other request — it saves the *fleet*
+work, not the caller their quota, and exempting cache hits would make the limit trivially avoidable.
+
+**Idempotency is a different control and has a different mechanism (SR-API-09).** The key is
+client-chosen, scoped to (tenant, subject), and a replay carrying the same key with a *different* URL
+is a 409 rather than a second answer — otherwise the key becomes an alias between two different
+submissions. A replay is checked before anything is charged, so a network blip does not become a
+lockout precisely when the client is already struggling.
+
+**Rate limits are a sliding-window counter, not a fixed window (SR-API-06).** A fixed window admits a
+full allowance in the last second of one window and again in the first second of the next — twice the
+configured rate, through a limiter reporting compliance. There are three scopes because there are
+three abuses: a compromised account floods as one user, a compromised endpoint agent floods as one
+device across every user who logs into it, and a misconfigured integration floods as the whole tenant
+while staying under both. Refusals do not consume budget, so `Retry-After` stays truthful and a
+badly-written retry loop is not punished more than a patient attacker.
+
+**The concurrency cap is derived from the queue, not from a counter (SR-API-06, SR-API-07).** The
+first design incremented a Redis counter at intake and left the supervisor (M5) to release it — which
+means a slot stranded by every crashed worker and a release protocol spanning two milestones.
+In-flight is now `XPENDING` on the consumer group: leased and unacknowledged, which is exactly the
+set of running detonations once the supervisor exists, with nothing to leak. Queue depth is lag plus
+pending rather than `XLEN`, because a stream keeps entries after they are acked and its length only
+grows — backpressure on `XLEN` would become permanent within a day.
+
+**The job payload carries no identity.** SPEC.md §3.2 gives the detonation zone no network path back
+to the control plane; a job descriptor naming the submitter would hand it the attribution data by
+another route. The key set is asserted exhaustively rather than by a denylist, because the realistic
+failure is not a decision to send identity — it is somebody adding `user_id` so a worker can write a
+nicer log line.
+
+**Uniform errors (SR-API-05).** One shape, and no path produces a stack trace, a DSN, a SQL fragment
+or the submitted value echoed back. The validation handler is replaced because pydantic's default
+body includes `input`, which turns a 422 into a reflection of attacker-controlled content into
+whatever reads the response. The trace id *is* returned: it is the one piece of internal state safe
+to hand out and the only one that makes a support conversation possible.
+
+**Request caps at the ASGI layer (SR-API-08).** `Content-Length` is checked before a byte is read,
+*and* the body is counted as it streams — a chunked request declares no length, so a length check
+alone is a control an attacker skips by omitting a header. The refusals happen before the application
+is entered, where no exception handler exists, so the error shape is built twice and a test asserts
+the two agree.
+
+### Three defects found while building this, each fixed at its cause
+
+**The API connected to Postgres as the database owner.** Every grant in
+`001_audit_append_only.sql` applies to `ilip_app`, so the append-only restriction was being applied to
+a role the application was not using: a correct migration, a passing test suite, and an unprotected
+running system. `deploy/sql/000_app_role.sh` now gives `ilip_app` a login from a generated password,
+Compose points `ILIP_POSTGRES_DSN` at it, and the role holds no `CREATE` and **no `DELETE` anywhere** —
+nothing the API does needs a row removed. The integration suite asserts it by using that role's own
+privileges.
+
+**`audit_event`'s primary key could not hold two tenants.** The chain is per tenant and each starts at
+sequence 0, so `seq` as a global primary key collides the moment a second tenant writes its first
+entry. Single-tenant deployments (D-01) never reach that, which is precisely why it had to be found by
+a test rather than in production. Now `PRIMARY KEY (tenant_id, seq)`.
+
+**The route-coverage gate was enumerating nothing.** `test_every_protected_route_is_covered` walked
+`app.routes` looking for `.path`; this FastAPI version wraps `include_router` in an `_IncludedRouter`
+that has none, so the loop saw three opaque objects, collected an empty set, and passed. A coverage
+gate that enumerates nothing passes forever. It now descends into included routers and asserts it
+found something.
+
+A fourth, smaller one: the first attempt at auditing a *refused* request opened a second database
+connection and deadlocked against the first's write lock — five seconds per rejected submission on
+SQLite, and pool exhaustion under load on Postgres. `Repositories.record_refusal` now does it on the
+same connection: roll back what the request had pending, append the entry, commit. One consequence is
+deliberate — the session touch performed during authentication goes with the rollback, so a refused
+request does not slide the caller's idle timeout.
+
+### Deviation from the plan, recorded
+
+`ILIP_TRUST_INBOUND_TRACE_HEADER` was to be enabled in M3 for authenticated callers. It stays off.
+Middleware runs before authentication, so it cannot know whether a caller is authenticated, and
+adopting a submitter's trace id lets them file their traffic inside somebody else's investigation or
+collapse every request onto one id. The claim is *recorded* instead, as `submission.client_trace_id` —
+the same treatment the endpoint's claimed clock already gets. The client can correlate its own logs
+with ours; it cannot choose our correlation id.
+
+Two smaller ones: `SubmissionCreateRequest.context` was written and removed before commit — it was
+accepted and silently discarded, and a field the API takes but drops is a lie to the client. And
+`RecordLogonRequest.identity_id` is a documented exemption in `DECLARED_EXEMPTIONS` rather than a
+judgement call in a review: it names the person who logged on, reported by an agent that is not that
+person, which is a subject being described rather than a caller claiming an identity.
+
+**Also fixed:** the secret-scan gate could not pass with its fallback engine. `scripts/secret_scan.sh`
+calls detect-secrets an always-runnable control, but four pre-existing lines — three test fixtures and
+two comments in `.gitleaks.toml` — were allowlisted for gitleaks only. Marked with the pragma both
+engines honour, so the gate is green whichever one is installed.
+
+Fast gate: **896 passed, 12 skipped, 1 xfailed** (was 635/10/1). Integration: **not run** — the Docker
+daemon is stopped on this machine, so the 24 new Compose-backed assertions in
+`tests/integration/test_m3_intake.py` are written and collected but unverified. They are the only part
+of M3 not yet demonstrated, and the milestone is not done until they are green.
+
+**Created**
+
+- `src/ilip/db/__init__.py`
+- `src/ilip/db/tables.py`
+- `src/ilip/db/engine.py`
+- `src/ilip/db/repositories.py`
+- `src/ilip/intake/__init__.py`
+- `src/ilip/intake/urls.py`
+- `src/ilip/intake/limits.py`
+- `src/ilip/intake/queue.py`
+- `src/ilip/intake/redis_backend.py`
+- `src/ilip/intake/submissions.py`
+- `src/ilip/api/errors.py`
+- `src/ilip/api/schemas.py`
+- `src/ilip/api/routes/submissions.py`
+- `scripts/check_sql.py`
+- `deploy/sql/000_app_role.sh`
+- `deploy/sql/002_core_schema.sql`
+- `tests/unit/db/test_sr_api_03_data_access_layer.py`
+- `tests/unit/db/test_schema_matches_the_migrations.py`
+- `tests/unit/intake/test_sr_api_08_url_validation.py`
+- `tests/unit/intake/test_sr_api_06_rate_limits.py`
+- `tests/unit/intake/test_job_payload_carries_no_identity.py`
+- `tests/unit/api/test_sr_api_intake.py`
+- `tests/unit/api/test_sr_api_04_05_10_request_surface.py`
+- `tests/security/test_sr_api_02_parameterised_sql.py`
+- `tests/integration/test_m3_intake.py`
+
+**Updated**
+
+- `src/ilip/api/app.py` — engine, queue and limiter wiring; the intake-posture startup line
+- `src/ilip/api/deps.py` — one connection per request; the tenant comes from the credential
+- `src/ilip/api/middleware.py` — request caps (SR-API-08) and CSP (SR-API-10)
+- `src/ilip/api/routes/identity.py` — async, repository-backed, explicit request models
+- `src/ilip/core/config.py` — intake limits, pool sizing, tenancy; production refuses a SQLite DSN
+- `deploy/sql/001_audit_append_only.sql` — the primary key is per tenant
+- `deploy/compose/docker-compose.yml` — the API connects as `ilip_app`; schema applied at initdb
+- `scripts/gen_dev_env.py`, `.env.example`, `Makefile` (`make sql`, `make migrate`), `pyproject.toml`
+- `tests/conftest.py` — a real database per test, seeded through the real repositories
+- `tests/unit/api/test_route_authorization.py` — rewritten against storage; the enumeration fixed
+- `tests/unit/test_api_health.py` — the unauthenticated surface, with intake in it
+- `tests/unit/audit/test_sr_aud_03_db_grants.py` — the per-tenant primary key
+- `tests/integration/conftest.py` — shared `psql` and `redis_cli` helpers
+- `.gitleaks.toml`, `tests/security/test_sr_sc_06_secret_scanning.py`,
+  `tests/unit/identity/test_local_auth_argon2.py`, `tests/unit/identity/test_sr_id_05_devices.py` —
+  fallback-engine allowlist parity
+- `CHANGELOG.md`
+
+**Deleted**
+
+- `src/ilip/api/state.py` — the M2 stand-in, replaced by `ilip.db.repositories`
+
+---
+
 ## 2026-08-13 — Fix: the API container could not start (uvicorn `--log-config /dev/null`)
 
 Closes the M1 defect recorded in the stage 3 entry. The API container crash-looped on every boot, so

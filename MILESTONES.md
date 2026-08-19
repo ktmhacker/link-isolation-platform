@@ -1,6 +1,6 @@
 # MILESTONES.md — ILIP Build Plan
 
-**Status:** Approved. **M1 complete and awaiting review**; M2 not started.
+**Status:** Approved. **M1 and M2 complete**; **M3 feature-complete, integration suite not yet run**.
 **Companion to:** [SPEC.md](./SPEC.md) (this is the expanded form of SPEC.md §13)
 **Version:** 0.1.0
 **Date:** 2026-08-12
@@ -53,7 +53,7 @@ Phase overview:
 
 ---
 
-### M2 — Identity, RBAC, attribution, audit
+### M2 — Identity, RBAC, attribution, audit ✅ complete
 
 **Delivers**
 - OIDC (Authorization Code + PKCE) for humans; analyst-mode local auth (Argon2id), clearly marked non-enterprise.
@@ -73,7 +73,7 @@ Phase overview:
 
 ---
 
-### M3 — Intake API, queue, abuse controls
+### M3 — Intake API, queue, abuse controls ⚠️ feature-complete; awaiting the Compose-backed run
 
 **Delivers**
 - `POST /v1/submissions` with authentication mandatory on every path.

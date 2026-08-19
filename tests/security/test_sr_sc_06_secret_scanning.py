@@ -143,7 +143,7 @@ class TestGateFiresOnPlantedSecrets:
             tmp_path,
             "TXT.txt",
             "ghp_"
-            + "A1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWxYz"
+            + "A1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWxYz"  # pragma: allowlist secret
             + "\n",  # pragma: allowlist secret / gitleaks:allow (deliberate test fixture)
         )
         result = run_scan(target, repo_root)

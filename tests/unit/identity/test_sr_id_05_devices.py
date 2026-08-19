@@ -104,7 +104,7 @@ class TestEnrollmentRequiresAdministrativeAuthority:
         _, record = credential()
         with pytest.raises(EnrollmentError):
             enroll_device(
-                presented_secret="not-the-secret",
+                presented_secret="not-the-secret",  # pragma: allowlist secret
                 credential=record,
                 identifiers=identifiers(),
                 pubkey_fingerprint=FINGERPRINT,
