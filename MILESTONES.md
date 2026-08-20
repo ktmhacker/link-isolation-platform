@@ -1,6 +1,6 @@
 # MILESTONES.md — ILIP Build Plan
 
-**Status:** Approved. **M1, M2 and M3 complete**; M4 not started.
+**Status:** Approved. **M1, M2, M3 and M4 complete**; M5 not started.
 **Companion to:** [SPEC.md](./SPEC.md) (this is the expanded form of SPEC.md §13)
 **Version:** 0.1.0
 **Date:** 2026-08-12
@@ -95,7 +95,7 @@ Phase overview:
 
 ## Phase B — Containment proven before detonation
 
-### M4 — Egress gateway & network boundary
+### M4 — Egress gateway & network boundary ✅ complete
 
 **Delivers**
 - Purpose-built egress gateway: gateway-side DNS resolution, IP policy applied **after** resolution to every answer, **pinned-IP connect**.
@@ -107,9 +107,13 @@ Phase overview:
 - Fail-closed behaviour when the gateway or policy engine is unavailable.
 
 **Done when**
-- The full SSRF/rebinding corpus is blocked: IPv4 and IPv6, loopback, RFC1918, link-local, CGNAT, `169.254.169.254`, IPv4-mapped, NAT64, decimal/octal/hex-encoded IPv4, split-horizon DNS answers, TTL-0 rebinding between resolution and connect, redirect chains terminating at loopback, `file://` and `gopher://` redirects.
-- A probe run **from inside the detonation network** cannot reach any control-plane service (API, Postgres, Redis, MinIO, metadata endpoint).
-- Killing the gateway stops detonation entirely — no traffic reaches the fixture site by any fallback path.
+- The full SSRF/rebinding corpus is blocked: IPv4 and IPv6, loopback, RFC1918, link-local, CGNAT, `169.254.169.254`, IPv4-mapped, NAT64, decimal/octal/hex-encoded IPv4, split-horizon DNS answers, TTL-0 rebinding between resolution and connect, redirect chains terminating at loopback, `file://` and `gopher://` redirects. — met (`tests/unit/egress/test_sr_egw_02_ip_policy.py`, `test_sr_egw_03_04_resolution_and_pinning.py`, `test_sr_egw_05_redirects.py`, and the same corpus through the running gateway in `tests/integration/test_m4_egress.py`)
+- A probe run **from inside the detonation network** cannot reach any control-plane service (API, Postgres, Redis, MinIO, metadata endpoint). — met (`tests/integration/test_m4_egress.py::TestTheDetonationNetworkIsIsolated`, executed inside the `probe` container; `tests/security/test_sr_egw_01_topology.py` is the fast-loop gate beside it)
+- Killing the gateway stops detonation entirely — no traffic reaches the fixture site by any fallback path. — met (`TestKillingTheGatewayStopsEverything`)
+
+**Carried forward, not silently dropped**
+- **Redirects inside a CONNECT tunnel are not individually screened.** The gateway cannot read a TLS stream. For `https://` the per-redirect re-check is carried by the fact that a redirect to a new host forces a new `CONNECT`, which is screened like any other; a same-host redirect reaches an address already screened; a cross-scheme redirect never reaches the proxy at all and is refused browser-side in M5. Closing the remainder would mean terminating TLS in the egress path — a CA private key in the component that talks to attacker-controlled servers — and that trade is not worth making.
+- **`ILIP_EGRESS_ALLOW_NETWORKS` exists** so the offline fixture sites SPEC.md §12.1 requires can be reached on an RFC1918 bridge. It relaxes exactly one objection ("this address is RFC1918") for addresses inside the listed networks, is refused outright in staging and production, and cannot reach loopback, link-local, the metadata addresses, CGNAT, multicast or any embedded IPv4 form even when set to `0.0.0.0/0`.
 
 **Requirements covered:** SR-EGW-01…11
 

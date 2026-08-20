@@ -1,15 +1,23 @@
-# ILIP — Stage 1 (Docker Compose) skeleton, Milestone 1.
+# ILIP — Stage 1 (Docker Compose), Milestones 1-4.
 #
 # Network topology is the security boundary in Stage 1, not a convenience
-# (SPEC.md §12.1). M1 establishes two of the four networks:
+# (SPEC.md §12.1). All four networks now exist:
 #
-#   control  internal, no route off-host: Postgres, Redis, MinIO, API
-#   edge     the only externally published surface: API only
+#   control     internal, no route off-host: Postgres, Redis, MinIO, API
+#   detonation  internal, NO control-plane member: detonation containers (M5)
+#               and the gateway's inward interface. `internal: true` means this
+#               network has no default route, so nothing on it can address the
+#               internet, the host, or 169.254.169.254 at all — the only way out
+#               is the gateway, and that is a property of the topology rather
+#               than of anything the sandbox is asked to respect.
+#   egress      the only externally routable network: the gateway's outward
+#               interface, plus the test-only fixture services
+#   edge        published ports: API and (from M9) the dashboard
 #
-# The `detonation` and `egress` networks are deliberately absent. They arrive in
-# M4 together with the egress gateway and the tests that prove a container on
-# the detonation network cannot reach anything on `control`. Declaring them now,
-# unused and unverified, would be scaffolding a future milestone.
+# **No service is on both `control` and `detonation`.** That is SPEC.md §3.2 and
+# it is the platform's central structural claim; `tests/integration/
+# test_m4_egress.py` proves it from inside a container on the detonation
+# network rather than by reading this file.
 #
 # No credential is hardcoded anywhere in this file. `make dev-env` generates a
 # .env with random local values; every variable below is required at run time
@@ -141,11 +149,167 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # --- M4: the egress gateway and the test-only targets it fetches ----------
+
+  egress-gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/images/egress.Dockerfile
+      args:
+        ILIP_BUILD_SHA: ${ILIP_BUILD_SHA:-unknown}
+        ILIP_BUILD_TIME: ${ILIP_BUILD_TIME:-unknown}
+    environment:
+      ILIP_ENVIRONMENT: ${ILIP_ENVIRONMENT:-dev}
+      ILIP_LOG_FORMAT: ${ILIP_LOG_FORMAT:-json}
+      ILIP_LOG_LEVEL: ${ILIP_LOG_LEVEL:-INFO}
+      ILIP_SERVICE_NAME: ilip-egress-gateway
+      # Bound to the detonation-side address only. The container also holds an
+      # interface on `egress`, and a listener on 0.0.0.0 would be an open proxy
+      # reachable from the one network that already has internet access.
+      ILIP_EGRESS_LISTEN_HOST: 172.28.240.10
+      ILIP_EGRESS_LISTEN_PORT: "8888"
+      ILIP_EGRESS_TOKEN_SECRET: ${EGRESS_TOKEN_SECRET:?set by make dev-env}
+      # Belt to the listener's braces: even reached on another interface, a
+      # client outside the detonation subnet is refused.
+      ILIP_EGRESS_CLIENT_NETWORKS: 172.28.240.0/24
+      # The offline fixture sites SPEC.md §12.1 requires live on an RFC1918
+      # bridge, so *that bridge* is the one private range the gateway may reach.
+      # It relaxes nothing else: loopback, link-local, the metadata address and
+      # every embedded IPv4 form stay denied. `Settings` refuses a non-empty
+      # value outside dev/test entirely.
+      ILIP_EGRESS_ALLOW_NETWORKS: 172.28.241.0/24
+      # Rules the kernel enforces even if the application has a bug. `enforce`
+      # means the container does not start without them.
+      # Shorter than the shipped default of 120s, and only here. This is the
+      # wall clock that ends a slowloris, so the fixture proving it has to burn
+      # the whole budget before the connection dies — at the product default
+      # that is one test costing two minutes on every CI run. Thirty seconds
+      # proves the same control in a quarter of the time. A real deployment
+      # keeps the default; see `ILIP_EGRESS_TOTAL_TIMEOUT_SECONDS` in
+      # .env.example.
+      ILIP_EGRESS_TOTAL_TIMEOUT_SECONDS: ${ILIP_EGRESS_TOTAL_TIMEOUT_SECONDS:-30}
+      EGRESS_FIREWALL_MODE: ${EGRESS_FIREWALL_MODE:-enforce}
+      EGRESS_FIREWALL_ALLOW: 172.28.240.0/24 172.28.241.0/24
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://172.28.240.10:8888/healthz', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      detonation:
+        ipv4_address: 172.28.240.10
+      egress: {}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    # Four capabilities, held by root and used only during start-up.
+    #
+    # NET_ADMIN and NET_RAW write the iptables rules. SETUID and SETGID are what
+    # `setpriv` needs in order to *drop* to uid 10001 — dropping privilege is
+    # itself a privileged operation, and with `cap_drop: [ALL]` alone the
+    # entrypoint fails with `setresuid: Operation not permitted` and the
+    # container restart-loops.
+    #
+    # None of the four survives the switch: changing from uid 0 to a non-zero
+    # uid clears the effective and permitted sets, and nothing in the image
+    # carries file capabilities to re-acquire them from. The gateway process
+    # therefore runs with `CapEff: 0`, which
+    # `tests/integration/test_m4_egress.py::TestTheNetworkLayerRules` reads out
+    # of /proc rather than taking on trust.
+    cap_add: [NET_ADMIN, NET_RAW, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Test-only (SPEC.md §12.1). On `egress` and nowhere else: as far as the
+  # gateway is concerned these are ordinary hosts on the internet, and neither
+  # can reach the control plane or the detonation network.
+  fixture-site:
+    build:
+      context: ../..
+      dockerfile: deploy/images/fixtures.Dockerfile
+    command: ["python", "fixture_site.py"]
+    environment:
+      FIXTURE_PORT: "8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    networks: [egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  echo-server:
+    build:
+      context: ../..
+      dockerfile: deploy/images/fixtures.Dockerfile
+    command: ["python", "echo_server.py"]
+    environment:
+      ECHO_PORT: "8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    networks: [egress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Stands in for a detonation container until M5 builds the real one. It has
+  # the shape that matters for M4's acceptance test — on `detonation`, on
+  # nothing else — and the assertions are run from inside it: every control-plane
+  # address unreachable, the internet unreachable except through the gateway,
+  # the metadata service unreachable by any route.
+  probe:
+    image: python:3.12.7-slim-bookworm
+    command: ["sleep", "infinity"]
+    networks: [detonation]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 networks:
   control:
     # No route off-host. Everything stateful lives here and nothing else may
     # publish a port onto it.
     internal: true
+
+  detonation:
+    # Where hostile code runs, from M5. `internal: true` is the strongest
+    # network-layer control available here: the bridge is created with no
+    # default route, so a container on it cannot reach the internet, the host,
+    # the metadata service, or any other Docker network — including `control`.
+    #
+    # The subnet is fixed rather than allocated, because the gateway binds its
+    # listener to a static address on it and refuses clients from anywhere else.
+    # An allocated subnet would make both of those a guess.
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.240.0/24
+
+  egress:
+    # The only externally routable network. The gateway's outward interface and
+    # the test-only fixture services live here and nothing else does.
+    ipam:
+      config:
+        - subnet: 172.28.241.0/24
+
   edge: {}
 
 volumes:

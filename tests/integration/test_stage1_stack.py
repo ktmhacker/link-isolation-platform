@@ -77,9 +77,16 @@ class TestNetworkIsolation:
             "makes exfiltration from a compromised container fail closed"
         )
 
-    def test_detonation_network_does_not_exist_yet(self) -> None:
-        """Milestone discipline, asserted. The detonation and egress networks
-        arrive in M4 *with* the tests that prove the isolation they promise."""
+    def test_the_detonation_and_egress_networks_exist(self) -> None:
+        """Until M4 this asserted their *absence*, as milestone discipline: the
+        two networks were to arrive with the tests proving the isolation they
+        promise, not before. They have arrived, so the assertion inverts rather
+        than disappears — a deleted test is indistinguishable from a test that
+        was quietly failing.
+
+        What they now have to be is proved next door, from inside the network,
+        by `tests/integration/test_m4_egress.py`.
+        """
         import subprocess
 
         result = subprocess.run(
@@ -89,8 +96,19 @@ class TestNetworkIsolation:
             check=False,
         )
         names = set(result.stdout.split())
-        assert "ilip_detonation" not in names
-        assert "ilip_egress" not in names
+        assert "ilip_detonation" in names
+        assert "ilip_egress" in names
+
+    def test_detonation_network_has_no_route_off_host(self) -> None:
+        """`internal: true` is the whole network-layer control on that side: the
+        bridge is created with no default route, so nothing on it can address
+        the internet, the host, or 169.254.169.254 at all."""
+        network = docker_inspect("network", "ilip_detonation")
+        assert network["Internal"] is True
+
+    def test_the_egress_network_is_routable(self) -> None:
+        """The direction that keeps it a gateway rather than a wall."""
+        assert docker_inspect("network", "ilip_egress")["Internal"] is False
 
 
 class TestContainerHardening:

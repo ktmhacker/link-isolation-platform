@@ -18,7 +18,7 @@ non-goals list.
 
 ## Status
 
-**Milestones 1 to 3 — foundations, identity, intake.** What exists today:
+**Milestones 1 to 4 — foundations, identity, intake, containment.** What exists today:
 
 | Delivered | Where |
 |---|---|
@@ -31,14 +31,34 @@ non-goals list.
 | Persistence: the single data-access layer and the schema | `src/ilip/db/`, `deploy/sql/002_core_schema.sql` |
 | Submission intake, canonicalisation, dedup, idempotency | `src/ilip/api/routes/submissions.py`, `src/ilip/intake/` |
 | Rate limits, concurrency cap, queue-depth backpressure | `src/ilip/intake/limits.py`, `queue.py` |
-| Compose stack: Postgres, Redis, MinIO, API | `deploy/compose/docker-compose.yml` |
+| Egress gateway: post-DNS IP policy, pinned-IP connect, per-redirect re-check | `src/ilip/egress/` |
+| Outbound fingerprint control and header hygiene | `src/ilip/egress/fingerprint.py` |
+| Per-job byte budgets, decompression caps, slowloris timeouts | `src/ilip/egress/budgets.py` |
+| Compose stack and the four-network boundary | `deploy/compose/docker-compose.yml` |
 | Hash-pinned dependencies + supply-chain gates | `requirements/`, `scripts/` |
 | CI: lint, types, tests, secret scan, SBOM, image scan, integration | `.github/workflows/ci.yml` |
 
 `POST /v1/submissions` is the **only** intake path, and authentication is mandatory
 on it in every profile (SR-API-01). Nothing detonates yet: the job is enqueued and
-waits for the supervisor, which arrives in M5 — after the egress boundary it will
-run behind is built and proven in M4.
+waits for the supervisor, which arrives in M5 — deliberately after the egress
+boundary it will run behind. Building the sandbox first would mean running
+attacker-controlled code against an unproven network boundary, which is the exact
+failure mode the design exists to prevent.
+
+**The containment boundary is now the topology, not a policy.** There are four
+networks and no service is on both `control` and `detonation`. The detonation
+network is `internal: true`, so it has no default route at all: nothing on it can
+address the internet, the host, or `169.254.169.254`, and the only way out is the
+gateway. `tests/integration/test_m4_egress.py` proves that from inside a container
+attached to that network, which is the only place the claim means anything.
+
+The gateway resolves DNS itself, applies IP policy to **every** address in the
+answer set, connects to the address it screened, and re-checks on every redirect
+and every new host. It refuses loopback, RFC1918, link-local, CGNAT, multicast,
+reserved and cloud-metadata ranges in IPv4 and IPv6, including the IPv4-mapped,
+NAT64, Teredo and 6to4 forms and the decimal, octal and hex spellings a browser
+accepts but `ipaddress.ip_address` does not. With no signing key it makes no
+connections at all — the fail-closed branch of SR-EGW-11.
 
 The API connects to Postgres as `ilip_app`, a role that holds no `CREATE` and no
 `DELETE`. That is what makes the append-only audit log a control rather than a
@@ -169,7 +189,23 @@ Recorded here rather than discovered later:
    same remediation, noted at the top of `.github/workflows/ci.yml`.
 3. **`make test-integration` needs Docker access.** If the daemon is
    unreachable, `sudo usermod -aG docker "$(id -un)" && newgrp docker`.
-4. **Fixture test-sites** (fake login page, redirect chain, auto-download,
-   clickjacking overlay) are not built yet. They land in M4/M6, with the
-   detonation worker that consumes them — building them now would leave
-   unexercised services in the Compose file.
+4. **Fixture test-sites**: the M4 slice exists (`deploy/fixtures/`) — redirect
+   chains, cross-scheme redirects, a decompression bomb, a slowloris responder.
+   The behavioural slice (fake login page, auto-download, clickjacking overlay)
+   lands with M6, alongside the analysis that reads it; building it now would
+   leave fixtures nothing exercises.
+5. **HTTPS redirects inside a CONNECT tunnel are not individually screened.**
+   The gateway cannot read a TLS stream, so for `https://` the per-redirect
+   re-check is carried by the fact that a redirect to a new host forces a new
+   `CONNECT`, which is screened like any other. A same-host redirect reaches an
+   address already screened. A redirect to a non-`http(s)` scheme never reaches
+   the proxy at all and is refused browser-side in M5. Closing the remaining gap
+   would mean terminating TLS in the egress path — a CA private key in the one
+   component that talks to attacker-controlled servers — and that trade is not
+   worth making. Stated rather than papered over.
+6. **The kernel-level egress rules need `iptables` on the host kernel.**
+   `EGRESS_FIREWALL_MODE=enforce` (the default) refuses to start the gateway
+   without them, because one control instead of two should be a refusal rather
+   than a log line. On a host whose kernel cannot, `warn` starts with the
+   application-layer policy alone — as an explicit decision, never a silent
+   downgrade.

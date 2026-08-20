@@ -55,9 +55,18 @@ ignore = [
 # and plays the attacker with psql on purpose, and `scripts/check_sql.py` — the
 # SR-API-02 gate — scans `src` and `scripts`, never `tests`. Application code has
 # no such exemption.
-"tests/**" = ["S105", "S106", "S108", "S603", "S607", "S608", "SLF001"]
+# S104 fires on the string "0.0.0.0" — in tests it is an address in the SSRF
+# corpus, never a bind address. S311 fires on `random`, which is exactly what a
+# *seeded, reproducible* test corpus needs; a corpus built from `secrets` would
+# be a different corpus on every run.
+"tests/**" = ["S104", "S105", "S106", "S108", "S311", "S603", "S607", "S608", "SLF001"]
 # The supply-chain scripts are CLIs; printing is their output channel.
 "scripts/**" = ["T20"]
+# The test-only fixture services are deliberately dependency-free stdlib
+# servers: they bind 0.0.0.0 inside their own container (S104), and they use
+# `%`-formatting because `BaseHTTPRequestHandler.log_message` defines the
+# interface that way (A002 on its `format` parameter).
+"deploy/fixtures/**" = ["S104", "A002"]
 
 [tool.ruff.lint.isort]
 # `scripts` holds the supply-chain gates, which are imported by their tests.
@@ -74,7 +83,7 @@ quote-style = "double"
 # ---------------------------------------------------------------------------
 [tool.mypy]
 python_version = "3.12"
-files = ["src", "tests", "scripts"]
+files = ["src", "tests", "scripts", "deploy"]
 mypy_path = "src"
 strict = true
 warn_unreachable = true

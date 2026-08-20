@@ -51,6 +51,8 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 
+from ilip.core.addresses import parse_ip_literal
+
 __all__ = [
     "ALLOWED_SCHEMES",
     "DEFAULT_MAX_URL_LENGTH",
@@ -307,39 +309,16 @@ def _normalise_ipv4(host: str) -> str | None:
     ``http://2130706433/``, ``http://0x7f.1/`` and ``http://0177.0.0.1/`` all
     reach 127.0.0.1 through a browser's parser but are not addresses to Python's.
     Left alone they would be treated as hostnames — one canonical form per
-    spelling, and an IP policy in M4 that never sees an IP.
+    spelling, and an IP policy at the gateway that never sees an IP.
+
+    The parsing itself is in :mod:`ilip.core.addresses`, because the egress
+    gateway has to reach the same conclusion about a redirect target and two
+    copies of this would drift.
     """
-    parts = host.split(".")
-    if len(parts) > 4 or not all(parts):
+    address = parse_ip_literal(host)
+    if address is None or address.version != 4:
         return None
-
-    values: list[int] = []
-    for part in parts:
-        try:
-            if part.lower().startswith("0x"):
-                values.append(int(part, 16))
-            elif part.startswith("0") and len(part) > 1:
-                values.append(int(part, 8))
-            elif part.isdigit():
-                values.append(int(part))
-            else:
-                return None
-        except ValueError:
-            return None
-
-    # The last component absorbs the remaining bytes: `127.1` is 127.0.0.1.
-    packed = 0
-    trailing_width = 4 - (len(values) - 1)
-    for index, value in enumerate(values):
-        width = trailing_width if index == len(values) - 1 else 1
-        if value >= 1 << (8 * width):
-            return None
-        packed = (packed << (8 * width)) | value
-
-    try:
-        return str(ipaddress.IPv4Address(packed))
-    except (ipaddress.AddressValueError, ValueError):
-        return None
+    return str(address)
 
 
 def _normalise_path(path: str) -> str:

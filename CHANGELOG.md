@@ -7,6 +7,227 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-19 — M4: the egress gateway and the network boundary
+
+**Milestone 4 is complete.** Delivers SR-EGW-01 to SR-EGW-11: a purpose-built egress gateway, the
+four-network Compose topology, and the tests that prove a container on the detonation network cannot
+reach anything on the control plane. M4 precedes M5 deliberately — the containment boundary is built
+and proven *before* the first hostile page is ever loaded, because building the sandbox first would
+mean running attacker-controlled code against an unproven boundary.
+
+**Resolve once, screen the whole answer, connect to what was screened.** Every DNS-rebinding bypass
+lives in the gap between the address a filter checked and the address a socket used, and that gap is
+closed structurally rather than by care: `screen_target()` returns a `ScreenedTarget`, which carries
+`addresses` and has no `resolve()` and no hostname-only constructor, and the connect path takes one.
+There is no second lookup for a TTL-0 flip to happen in, because there is nothing to call. The
+rebinding test asserts the number — resolution happened *once* — rather than sleeping between the
+check and the connect and hoping the record flipped, which is a test that passes on a fast machine
+for the wrong reason.
+
+**Every answer, not the first one.** A hostname with one public and one private A record is refused
+whole. Connecting to a permitted answer and ignoring the rest leaves the outcome to resolver
+ordering, and resolver ordering is something the attacker configures.
+
+**Why a purpose-built proxy rather than Squid or Envoy** (SPEC.md §11.3, and this is the argument for
+it). An ACL language expresses "deny 10.0.0.0/8", which sounds like the requirement and is not: it
+screens the address the resolver happened to return *to the ACL evaluation*, and leaves the connect
+path free to resolve again.
+
+**The corpus is the requirement's own list, plus every spelling a browser accepts.** `2130706433`,
+`0x7f000001`, `0177.0.0.1` and `127.1` all reach loopback through `inet_aton` and are hostnames to
+`ipaddress.ip_address` — so a filter that asks Python decides they are names, resolves them, and
+connects to 127.0.0.1 having concluded the target was public. That parser now lives in
+`ilip.core.addresses` and is shared with intake, because the gateway has to reach the same conclusion
+about a *redirect* target and two copies of it would be one implementation and one bug. IPv4-mapped,
+NAT64, Teredo and 6to4 are refused outright even when the embedded address is public: every one of
+those encodings exists precisely so that one layer sees IPv6 and another sees IPv4, and refusing the
+shape is cheaper than being right about which layer wins.
+
+**The escape hatch, and its walls.** SPEC.md §12.1 requires fixture pages served offline so tests
+never depend on live malicious sites — and a Docker bridge is RFC1918, so *some* private space has to
+be reachable in dev. `ILIP_EGRESS_ALLOW_NETWORKS` is narrow in two directions at once: an address
+must be inside a configured network *and* its only objection must be that it is private. Fifteen
+parametrised cases assert that an operator writing `0.0.0.0/0` still cannot reach loopback,
+link-local, the metadata addresses, CGNAT, multicast or any embedded form — and `Settings` refuses a
+non-empty value outside dev/test entirely.
+
+**Three transfer controls, because there are three attacks and none of them stops the others.** A
+large response is stopped by a byte cap. A decompression bomb is not — it is small on the wire, so
+the cap reads "10 KB" while the process decompressing it dies — so the meter runs on the
+*decompressed* stream, incrementally, because a check performed after decompressing is a check
+performed by the crash. Slowloris is stopped by neither, being small *and* slow: a peer dribbling one
+byte every few hundred milliseconds resets an idle timer forever, so the control is a wall clock on
+the whole exchange. The ratio cap is measured against a realistic corpus rather than a repeated
+string; the first draft of that test used 30,000 copies of one paragraph, compressed at 336:1, and
+was asserting that the guard tolerates something it should refuse.
+
+**Header hygiene is subtractive; the fingerprint is additive.** `X-Forwarded-For`, `Forwarded`, `Via`
+and `X-Real-IP` are *removed* rather than appended to — the opposite of what a normal reverse proxy
+does, and the whole difference between a proxy that serves a user and one that quarantines a page.
+The egress token is stripped too: forwarded to the target it becomes a token the target can replay.
+Cookies are deliberately **kept**, and that is a decision rather than an omission: the profile is
+fresh per submission, so every cookie on this path was set by the target during the run and is part
+of the behaviour under analysis. There is no user cookie in the zone to protect, because none is ever
+put there.
+
+**The gateway has no management surface at all**, which is the cheapest way to satisfy "unreachable
+from the detonation network's management surface" (SR-EGW-09). `/healthz` returns two fields and
+nothing else; every other path is a 404, including under POST/PUT/PATCH/DELETE, so a future "debug
+endpoint just for operators" fails a test rather than a review. A denial returns a *category*
+(`private`), never the matched CIDR — otherwise the zone could map the operator's network by
+submitting addresses and reading the refusals.
+
+**Fail-closed is the absence of a code path, not a mode.** With no signing key the gateway boots,
+answers `/healthz` with `egress_ready:false`, and makes no connections at all — it does not fall back
+to unauthenticated egress, because a detonation with no egress is a failed job and a detonation with
+unpoliced egress is an open proxy. An unresolvable host, an unreachable upstream, an unparseable
+response head and an exceeded budget all end the same way.
+
+### The boundary is the topology, not a policy
+
+Four networks, and `internal: true` on `detonation` is doing more work than any rule could: the
+bridge is created with no default route, so nothing on it can address the internet, the host, the
+metadata service, or any other Docker network. The integration probes distinguish *refused* from
+*unreachable* precisely because a boolean would erase the distinction that matters — refused means
+something answered, which means a route existed.
+
+The gateway binds its listener to a static address on the detonation subnet rather than `0.0.0.0`. It
+also holds an interface on `egress`, and a listener on every interface would be an open proxy
+reachable from the one network that already has internet access. `ILIP_EGRESS_CLIENT_NETWORKS` is the
+belt to that brace.
+
+The kernel-level half of SR-EGW-02 ("blocked at the gateway **and** at the network layer") is an
+iptables chain written by the container entrypoint, which then `setpriv`s to uid 10001 — root holds
+NET_ADMIN for as long as it takes to write the rules, and the gateway process never has it. Docker's
+embedded resolver lives at 127.0.0.11, so the rules permit that address *before* denying 127/8; a
+blanket loopback denial placed first removes all name resolution, and the gateway then fails every
+lookup for a reason that looks nothing like a firewall rule. `EGRESS_FIREWALL_MODE=enforce` refuses
+to start the container if the rules cannot be installed, because one control instead of two should be
+a refusal rather than a log line.
+
+`tests/security/test_sr_egw_01_topology.py` is the fast-loop gate beside the integration one. Nobody
+deletes a network; what happens is that a service acquires one more connection than it had and
+`detonation` appears in a `networks:` list that already contained `control`. That is a one-line diff
+that works perfectly and dissolves SPEC.md §3.2, and it should fail in the commit that introduces it.
+
+### Four defects the tests found while being written
+
+**The head reader handed body bytes to the header parser.** A socket read returns whatever the kernel
+has, which for any small response is the head *and* the body in one buffer — so `parse_response_head`
+was given a fragment of the entity and reported the message malformed. Every response that arrived in
+a single packet failed. The reader now returns the head and the remainder, and the relay starts from
+the right byte.
+
+**A redirect to a scheme with no default port was refused as a malformed authority.** `ftp://host/`
+and `file://localhost/` produced `malformed_authority` rather than `scheme_not_allowed`, because the
+authority was split before the scheme was judged. The scheme is now enough on its own — and it has to
+be, since there is no default port to invent for a scheme the gateway will not speak.
+
+**A short-delivered body was logged as complete.** An origin declaring `Content-Length: 100000` and
+sending five bytes ended the relay loop through the normal exit. The browser holds less page than the
+server said it was sending, and a verdict drawn from a partial document has to know the document was
+partial — otherwise an attacker who controls where the cut falls controls what the analyser sees.
+
+**A request carrying both `Content-Length` and `Transfer-Encoding` was accepted.** The response path
+refused that ambiguity from the first draft; the request path read the `Content-Length` and ignored
+the rest. That is CL.TE request smuggling *from inside the detonation zone, through the component
+that exists to screen it*. Both shapes are now refused: with a `Content-Length` beside it the message
+has two endings, and without one the body is chunked while the gateway sets its own framing on the
+way out.
+
+### What the Compose-backed run then found
+
+Six more defects, none of them visible to the unit suite, and the two that
+matter most were in code the unit suite had covered — badly.
+
+**The connection log crashed on every single record.** `ConnectionRecord.as_dict()`
+carries an `event` key; structlog's keyword for the log message is also `event`; passing both is a
+`TypeError`. It was raised on the connection path, so it took the handler with it: the caller got a
+closed socket instead of a refusal and the gateway logged a traceback instead of a decision — the
+exact opposite of SR-EGW-08, from the component whose logs are supposed to be the *facts* against
+which the sandbox's claims are checked. Every test above used `RecordingConnectionLog`, which appends
+to a list, so none of them reached the real sink. The one test that named it inspected its source
+text. There is now a test that configures the real pipeline, emits, and parses the line back,
+parametrised over every `EgressEvent` — because the defect was in the one line every event goes
+through.
+
+**The kernel rules broke the gateway's own DNS.** Docker's embedded resolver is at 127.0.0.11, which
+the rules already exempted; what they did not exempt is the resolver *forwarding* the queries it
+cannot answer locally, which it does over the same loopback on a port it picks. Permitting
+`--dport 53` was tried and the packets still rejected were UDP to another port. The symptom was a
+lookup whose A record resolved perfectly well reporting `Temporary failure in name resolution`,
+because the unanswered AAAA came back SERVFAIL. UDP within 127/8 is now permitted and TCP is not,
+which keeps the half with security content: an SSRF-to-loopback is an HTTP connection.
+
+**`cap_drop: [ALL]` stopped the container dropping root.** Dropping privilege is itself privileged —
+`setpriv` needs SETUID and SETGID — so the entrypoint failed with `setresuid: Operation not
+permitted` and the container restart-looped. Both are added and neither survives the uid change; the
+integration suite reads `CapEff: 0` out of `/proc/1/status` rather than taking it on trust.
+
+**A shared job id made the suite fail seven tests the gateway had judged correctly.** One
+module-scoped token meant one job id, and the redirect-hop counter is per job — so the eleventh
+redirect test was refused with `redirect_loop` whatever it was testing. Each test is its own
+detonation job and now gets its own id, with a random suffix because job state outlives the token by
+fifteen minutes and a suite that only passes when it has not been run recently is a suite nobody
+trusts. The loop guard itself is now asserted deliberately, against the running gateway.
+
+**Two harness bugs that presented as security results.** The probe helper passed multi-line Python
+through `sh -c`, where `\n` inside double quotes stays a literal backslash-n — Python got a syntax
+error, the probe printed nothing, and "no output" reads exactly like "the network is unreachable".
+And `socket.create_connection` sat outside the `try`, so the one test that *stops* the gateway died
+before printing its result. Both were producing the right answer for the wrong reason.
+
+**The dev stack's wall clock is shortened to 30s**, and only there. It is the budget a slowloris has
+to exhaust before the connection dies, so at the shipped 120s default that fixture costs two minutes
+on every CI run. A real deployment keeps the default.
+
+Fast gate: **1346 passed, 12 skipped, 1 xfailed** (was 898/12/1).
+Integration: **116 passed, 0 skipped** (was 56), from a clean `down -v` through `make test-integration`.
+
+**Created**
+
+- `src/ilip/egress/__init__.py`, `__main__.py`
+- `src/ilip/egress/policy.py` — the address, scheme and port policy (SR-EGW-02)
+- `src/ilip/egress/resolver.py` — gateway-side DNS and address pinning (SR-EGW-03, 04)
+- `src/ilip/egress/proxy.py` — the gateway itself (SR-EGW-01, 04, 05, 09, 11)
+- `src/ilip/egress/http.py` — message framing; refuse rather than repair
+- `src/ilip/egress/budgets.py` — byte, time and decompression caps (SR-EGW-10)
+- `src/ilip/egress/fingerprint.py` — header hygiene and the outbound profile (SR-EGW-06, 07)
+- `src/ilip/egress/tokens.py` — per-job egress tokens
+- `src/ilip/egress/connlog.py` — the connection log (SR-EGW-08)
+- `src/ilip/core/addresses.py` — one reading of an IP literal, shared with intake
+- `deploy/images/egress.Dockerfile`, `egress-entrypoint.sh`, `egress-firewall.sh`
+- `deploy/images/fixtures.Dockerfile`
+- `deploy/fixtures/fixture_site.py`, `echo_server.py` — test-only targets (SPEC.md §12.1)
+- `tests/unit/egress/conftest.py` — a real gateway on a real socket
+- `tests/unit/egress/test_sr_egw_02_ip_policy.py` — the hostile-address corpus
+- `tests/unit/egress/test_sr_egw_03_04_resolution_and_pinning.py`
+- `tests/unit/egress/test_sr_egw_05_redirects.py`
+- `tests/unit/egress/test_sr_egw_06_07_fingerprint.py`
+- `tests/unit/egress/test_sr_egw_08_09_log_and_surface.py`
+- `tests/unit/egress/test_sr_egw_10_budgets.py`
+- `tests/unit/egress/test_sr_egw_11_fail_closed.py`
+- `tests/unit/egress/test_http_message_framing.py`
+- `tests/security/test_sr_egw_01_topology.py` — the fast-loop gate on the boundary
+- `tests/integration/test_m4_egress.py` — the acceptance tests, run inside the detonation network
+
+**Updated**
+
+- `src/ilip/core/config.py` — the egress settings; production refuses a non-empty allow-list
+- `src/ilip/intake/urls.py` — the IPv4-spelling parser moved to `ilip.core.addresses`
+- `deploy/compose/docker-compose.yml` — the `detonation` and `egress` networks, the gateway, the
+  fixture services, and the probe that stands in for a detonation container until M5
+- `scripts/gen_dev_env.py`, `.env.example` — `EGRESS_TOKEN_SECRET` and the gateway knobs
+- `Makefile` — lint, format and the SQL gate now cover `deploy/`
+- `pyproject.toml` — `deploy` under mypy; `S104`/`S311` allowed in tests, where they are corpus data
+  and a seeded generator rather than a bind address and a weak RNG
+- `tests/integration/test_stage1_stack.py` — the M1 assertion that the detonation network does *not*
+  exist is inverted rather than deleted; a removed test is indistinguishable from one that was
+  quietly failing
+- `README.md`, `MILESTONES.md`, `CHANGELOG.md`
+
+---
+
 ## 2026-08-19 — M3: intake API, queue, and abuse controls; real persistence
 
 **Milestone 3 is complete.** Delivers SR-API-01 to SR-API-10 and replaces

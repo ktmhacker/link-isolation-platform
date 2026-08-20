@@ -42,6 +42,11 @@ def main() -> int:
         # rewrite the audit log or drop the trigger that protects it.
         f"POSTGRES_APP_PASSWORD={token()}",
         f"REDIS_PASSWORD={token()}",
+        # HMAC key for per-job egress tokens (M4). Without it the gateway
+        # refuses every request and no detonation reaches the internet — the
+        # fail-closed branch of SR-EGW-11, and the reason this is generated
+        # rather than left optional in a local stack.
+        f"EGRESS_TOKEN_SECRET={token()}",
         "MINIO_ROOT_USER=ilip-local",
         f"MINIO_ROOT_PASSWORD={token()}",
         # Host port the API is published on. Deliberately NOT prefixed ILIP_:
@@ -50,6 +55,11 @@ def main() -> int:
         # for a typo'd security setting, and exactly the wrong behaviour for a
         # Compose-only knob. ILIP_ means "read by the application", nothing else.
         "COMPOSE_API_PUBLISH_PORT=8000",
+        # `enforce` refuses to start the gateway if the kernel-level SR-EGW-02
+        # rules cannot be installed. Set to `warn` on a host whose kernel has no
+        # iptables — the application-layer policy is unchanged, and it becomes a
+        # decision the operator made rather than a silent downgrade.
+        "EGRESS_FIREWALL_MODE=enforce",
         "",
         "# --- Application settings (ILIP_ prefix) ---",
         "ILIP_ENVIRONMENT=dev",

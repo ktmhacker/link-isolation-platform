@@ -81,13 +81,13 @@ hooks: ## Install the pre-commit hook (runs 'make test')
 
 .PHONY: lint
 lint: ## ruff check + format check
-	$(RUFF) check src tests scripts
-	$(RUFF) format --check src tests scripts
+	$(RUFF) check src tests scripts deploy
+	$(RUFF) format --check src tests scripts deploy
 
 .PHONY: format
 format: ## Apply ruff formatting
-	$(RUFF) format src tests scripts
-	$(RUFF) check --fix src tests scripts
+	$(RUFF) format src tests scripts deploy
+	$(RUFF) check --fix src tests scripts deploy
 
 .PHONY: types
 types: ## mypy --strict
@@ -107,7 +107,7 @@ pins: ## Verify every dependency is pinned with hashes (SR-SC-01)
 
 .PHONY: sql
 sql: ## Verify no SQL is built from strings (SR-API-02)
-	$(PY) scripts/check_sql.py src scripts
+	$(PY) scripts/check_sql.py src scripts deploy
 
 .PHONY: check-images
 check-images: ## Verify container base images carry no floating tags (SR-SC-02)

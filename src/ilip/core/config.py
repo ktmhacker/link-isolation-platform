@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
+import ipaddress
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -142,6 +143,17 @@ OPTIONAL_FEATURES: tuple[OptionalFeature, ...] = (
             "unaffected — the LLM never influences label or confidence."
         ),
         spec_ref="SR-LLM-01",
+    ),
+    OptionalFeature(
+        name="egress.gateway",
+        requires=("egress_token_secret",),
+        degraded_behaviour=(
+            "The egress gateway refuses every request and no detonation can "
+            "reach the internet. This is the fail-closed branch of SR-EGW-11, "
+            "not a reduced service: the alternative to a policed egress path is "
+            "no egress path, never an unpoliced one."
+        ),
+        spec_ref="SR-EGW-11",
     ),
     OptionalFeature(
         name="identity.oidc",
@@ -284,6 +296,63 @@ class Settings(BaseSettings):
     #: request ever made.
     idempotency_ttl_seconds: int = Field(default=86_400, ge=60, le=2_592_000)
 
+    # ---- Egress gateway (SR-EGW-*) -------------------------------------------------
+    #: A static address on the *detonation* network in Stage 1, not 0.0.0.0. The
+    #: gateway also holds an interface on the egress network, and a listener
+    #: bound to every interface would be an open proxy reachable from the one
+    #: side that already has internet access. Binding to the detonation address
+    #: is the primary control; `egress_client_networks` is the belt to it.
+    egress_listen_host: str = "0.0.0.0"  # noqa: S104 - overridden in deployment; see above
+    egress_listen_port: int = Field(default=8888, ge=1, le=65535)
+
+    #: HMAC key for per-job egress tokens. Absent means **no egress at all** —
+    #: the gateway boots, answers /healthz, and refuses every proxy request
+    #: (SR-EGW-11). Optional like every other secret; what differs is that its
+    #: absence disables a capability rather than degrading one.
+    egress_token_secret: SecretStr | None = None
+    egress_token_ttl_seconds: int = Field(default=900, ge=30, le=86_400)
+
+    #: Comma-separated CIDRs whose only policy objection may be overruled. For
+    #: the offline fixture sites SPEC.md §12.1 requires, which live on an RFC1918
+    #: Docker bridge. Refused outright in staging and production — see
+    #: `_enforce_production_safety` — and even when set it cannot reach
+    #: loopback, link-local, the metadata address, or any embedded IPv4 form.
+    egress_allow_networks: str = ""
+    #: Comma-separated CIDRs permitted to *use* the proxy. Empty means the
+    #: listener's binding is the only restriction.
+    egress_client_networks: str = ""
+    #: Comma-separated destination ports. See `ilip.egress.policy`.
+    egress_allowed_ports: str = "80,443,8080,8443"
+
+    #: SR-EGW-10. Bytes on the wire, per connection and across one job.
+    egress_connection_byte_cap: int = Field(default=64 * 1024 * 1024, ge=64 * 1024)
+    egress_job_byte_budget: int = Field(default=256 * 1024 * 1024, ge=64 * 1024)
+    egress_connect_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    #: Silence from the peer before it is considered gone.
+    egress_idle_timeout_seconds: float = Field(default=20.0, gt=0, le=300)
+    #: Wall clock for the whole exchange. This is the slowloris control: an idle
+    #: timeout alone never fires against a peer that dribbles one byte at a time.
+    egress_total_timeout_seconds: float = Field(default=120.0, gt=0, le=1800)
+    egress_decompression_ratio: int = Field(default=200, ge=2, le=10_000)
+    egress_decompressed_byte_cap: int = Field(default=64 * 1024 * 1024, ge=64 * 1024)
+    #: 3xx responses relayed for one job before the chain is called a loop.
+    egress_max_redirects: int = Field(default=10, ge=0, le=50)
+
+    #: SR-EGW-07. ``None`` means "use the profile shipped in
+    #: `ilip.egress.fingerprint`", which stays the single source of truth for
+    #: what ILIP looks like on the wire — repeating those strings here would give
+    #: the platform two answers to the question "what is our user agent", and the
+    #: one in the config file would win silently. Stable across runs by design: a
+    #: fingerprint that varies per request is itself a fingerprint.
+    egress_user_agent: str | None = None
+    egress_accept_language: str | None = None
+    egress_accept: str | None = None
+    egress_accept_encoding: str | None = None
+    egress_timezone: str | None = None
+    egress_viewport_width: int | None = Field(default=None, ge=320, le=7680)
+    egress_viewport_height: int | None = Field(default=None, ge=240, le=4320)
+    egress_platform: str | None = None
+
     # ---- Audit --------------------------------------------------------------------
     #: SR-AUD-04. The documented default is 365 days (SPEC.md §10). The floor is
     #: 1 day rather than 0 because a zero-day retention is a disabled audit log
@@ -323,8 +392,43 @@ class Settings(BaseSettings):
             # and a deployment that reached production on it would have an audit
             # log the application itself could rewrite.
             problems.append("ILIP_POSTGRES_DSN must not be a SQLite URL outside dev/test")
+        if self.egress_allow_networks.strip():
+            # The escape hatch exists for the offline fixture sites SPEC.md
+            # §12.1 requires, which sit on an RFC1918 bridge. In a real
+            # deployment there is no such fixture and the only thing the setting
+            # could do is let the detonation zone reach the operator's own
+            # network — which is the single outcome this milestone exists to
+            # prevent.
+            problems.append("ILIP_EGRESS_ALLOW_NETWORKS must be empty outside dev/test")
         if problems:
             raise ValueError("; ".join(problems))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_egress_lists(self) -> Settings:
+        """Parse the comma-separated egress lists at boot, not at first request.
+
+        A typo in a CIDR is a security-relevant misconfiguration, and the moment
+        to find out is process start — not the first time a detonation needs the
+        network, by which point the failure looks like an outage rather than a
+        settings error.
+        """
+        for name in ("egress_allow_networks", "egress_client_networks"):
+            raw: str = getattr(self, name)
+            for item in (part.strip() for part in raw.split(",")):
+                if not item:
+                    continue
+                try:
+                    ipaddress.ip_network(item, strict=False)
+                except ValueError as exc:
+                    raise ValueError(f"ILIP_{name.upper()}: {exc}") from exc
+
+        ports = [part.strip() for part in self.egress_allowed_ports.split(",") if part.strip()]
+        if not ports:
+            raise ValueError("ILIP_EGRESS_ALLOWED_PORTS must name at least one port")
+        for item in ports:
+            if not item.isdigit() or not 1 <= int(item) <= 65535:
+                raise ValueError(f"ILIP_EGRESS_ALLOWED_PORTS: not a port: {item}")
         return self
 
     # ---- Derived views ------------------------------------------------------------
