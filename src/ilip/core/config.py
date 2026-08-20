@@ -302,7 +302,13 @@ class Settings(BaseSettings):
     #: bound to every interface would be an open proxy reachable from the one
     #: side that already has internet access. Binding to the detonation address
     #: is the primary control; `egress_client_networks` is the belt to it.
-    egress_listen_host: str = "0.0.0.0"  # noqa: S104 - overridden in deployment; see above
+    #: Loopback by default, deliberately. A gateway bound to every interface is
+    #: an open proxy on whichever of its networks is routable, and a default
+    #: that is wrong in the unsafe direction is the one nobody notices. The
+    #: Compose file sets the detonation-side address explicitly; a deployment
+    #: that forgets to gets a gateway nothing can reach, which is a loud failure
+    #: rather than a silent exposure.
+    egress_listen_host: str = "127.0.0.1"
     egress_listen_port: int = Field(default=8888, ge=1, le=65535)
 
     #: HMAC key for per-job egress tokens. Absent means **no egress at all** —

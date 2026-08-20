@@ -429,12 +429,16 @@ class EgressGateway:
         if not parts.scheme or not parts.netloc:
             raise _Refusal(400, "not_an_absolute_uri", "Bad Request")
         scheme = parts.scheme.lower()
+        if "@" in parts.netloc:
+            # Before the authority is split, not after. `user:pass@host` makes
+            # `_split_authority` rpartition on the wrong colon and refuse it as a
+            # malformed authority — a refusal, but for the wrong reason, and one
+            # that hides a deliberate deception (`https://paypal.com@evil.tld`)
+            # behind a parse error. Userinfo is stripped at intake and has no
+            # business reappearing on a proxy request line.
+            raise _Refusal(400, "userinfo_in_request_target", "Bad Request")
         default_port = _DEFAULT_PORTS.get(scheme, 0)
         host, port = _split_authority(parts.netloc, default_port=default_port)
-        if "@" in parts.netloc:
-            # Userinfo is stripped at intake and has no business reappearing on
-            # a proxy request line.
-            raise _Refusal(400, "userinfo_in_request_target", "Bad Request")
 
         target = await self._screen(exchange, scheme=scheme, host=host, port=port)
 

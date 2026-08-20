@@ -293,3 +293,39 @@ class TestEveryOtherFailureIsAlsoADenial:
         )
         assert status_of(response) == 404
         assert harness.connects == []
+
+
+class TestTheRequestTargetIsNotADeception:
+    """`https://paypal.com@evil.tld` is the shape this platform exists to
+    analyse, and the shape a proxy must never resolve as `paypal.com`."""
+
+    @pytest.mark.parametrize(
+        "netloc",
+        ["user:pass@evil.tld", "paypal.com@evil.tld", "user@evil.tld", "@evil.tld"],
+    )
+    async def test_userinfo_on_the_request_line_is_refused_as_userinfo(
+        self, harness: Harness, netloc: str
+    ) -> None:
+        """The reason matters as much as the refusal. Checked after the
+        authority split, `user:pass@host` makes the parser rpartition on the
+        wrong colon and report `malformed_authority` — still a refusal, but one
+        that files a deliberate deception under "parse error"."""
+        response = await harness.get(url=f"http://{netloc}/page")
+        assert status_of(response) == 400
+        assert header_of(response, REASON_HEADER) == "userinfo_in_request_target"
+
+    async def test_no_connection_is_attempted(self, harness: Harness) -> None:
+        await harness.get(url="http://paypal.com@evil.tld/")
+        assert harness.connects == []
+
+
+class TestTheListenDefaultFailsSafe:
+    def test_the_gateway_does_not_bind_every_interface_by_default(self) -> None:
+        """A default that is wrong in the unsafe direction is the one nobody
+        notices. Bound to 0.0.0.0 the gateway is an open proxy on whichever of
+        its networks is routable; bound to loopback it is merely useless until
+        configured, which is a loud failure."""
+        from ilip.core.config import Settings
+
+        settings = Settings(_env_file=None)  # type: ignore[call-arg]
+        assert settings.egress_listen_host == "127.0.0.1"

@@ -7,6 +7,46 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-20 — M4 follow-up: two logic errors in the gateway's own code
+
+Two defects found by probing the M4 code rather than by a failing test. Both sit in M4's own surface,
+so they belong to M4's review cycle rather than to a later milestone. They were originally committed
+together with the SR-SC-02 supply-chain work; that half is deliberately **not** here — it rewrites CI
+and every Dockerfile, and a change that size has no business riding along on a two-file correctness
+fix. It waits on its own review, and the SR-SC-02 xfail therefore still stands.
+
+**The userinfo check ran after the authority split.** `user:pass@evil.tld` on a proxy request line
+made `_split_authority` rpartition on the wrong colon and refuse the target as `malformed_authority`.
+Still a refusal, and nothing unsafe was ever connected to — but the reason was wrong, and here the
+reason is the product. `https://paypal.com@evil.tld` is precisely the deception this platform exists
+to identify; filing it under "parse error" means the connection log, which is the record an analyst's
+conclusions are checked against, describes a phishing URL as a typo. The check now runs before the
+split, and four parametrised shapes assert the *reason* rather than only the status.
+
+**`ILIP_EGRESS_LISTEN_HOST` defaulted to `0.0.0.0`.** The gateway holds an interface on a routable
+network, so that default is an open proxy for any deployment that does not override it. The Compose
+file does override it — the shipped stack was never exposed — but a default that is wrong in the
+unsafe direction is the one nobody notices, and the topology test asserting the Compose value is not
+`0.0.0.0` was checking the deployment while the code still shipped the hazard. It defaults to
+loopback now: a deployment that forgets gets a gateway nothing can reach, which is a loud failure
+rather than a silent exposure.
+
+**Verified**
+
+- `make test` — 1352 passed, 12 skipped, 1 xfailed (116 deselected). The six new tests account for
+  the rise from M4's 1346; the xfailed one is SR-SC-02, still open by design.
+- `make test-integration` from a clean `down -v` — 116 passed, 0 failed, in 103s.
+
+**Updated**
+
+- `src/ilip/egress/proxy.py` — the userinfo check precedes the authority split
+- `src/ilip/core/config.py` — `egress_listen_host` defaults to `127.0.0.1`
+- `tests/unit/egress/test_sr_egw_11_fail_closed.py` — the refusal *reason* for four userinfo shapes,
+  that no connection is attempted, and that the listen default is not a wildcard bind
+- `CHANGELOG.md`
+
+---
+
 ## 2026-08-19 — M4: the egress gateway and the network boundary
 
 **Milestone 4 is complete.** Delivers SR-EGW-01 to SR-EGW-11: a purpose-built egress gateway, the
