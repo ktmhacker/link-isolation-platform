@@ -18,7 +18,8 @@ non-goals list.
 
 ## Status
 
-**Milestones 1 to 4 — foundations, identity, intake, containment.** What exists today:
+**Milestones 1 to 5 — foundations, identity, intake, containment, detonation.**
+What exists today:
 
 | Delivered | Where |
 |---|---|
@@ -34,6 +35,9 @@ non-goals list.
 | Egress gateway: post-DNS IP policy, pinned-IP connect, per-redirect re-check | `src/ilip/egress/` |
 | Outbound fingerprint control and header hygiene | `src/ilip/egress/fingerprint.py` |
 | Per-job byte budgets, decompression caps, slowloris timeouts | `src/ilip/egress/budgets.py` |
+| One-shot detonation sandbox: non-root, no caps, read-only rootfs, seccomp | `deploy/images/detonation.Dockerfile`, `src/ilip/detonation/` |
+| Supervisor/courier: strict result schema, path confinement, external kill | `src/ilip/supervisor/` |
+| Isolation class detected, recorded, and fail-closed on a configured minimum | `src/ilip/supervisor/isolation.py` |
 | Compose stack and the four-network boundary | `deploy/compose/docker-compose.yml` |
 | Hash-pinned dependencies + supply-chain gates | `requirements/`, `scripts/` |
 | CI: lint, types, tests, secret scan, SBOM, image scan, integration | `.github/workflows/ci.yml` |

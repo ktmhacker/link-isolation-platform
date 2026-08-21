@@ -359,6 +359,61 @@ class Settings(BaseSettings):
     egress_viewport_height: int | None = Field(default=None, ge=240, le=4320)
     egress_platform: str | None = None
 
+    # ---- Detonation sandbox and supervisor (SR-DET-*, SR-SUP-*) --------------------
+    #: The image one detonation runs. Tagged rather than digest-pinned for the
+    #: same reason as every other image here — see SR-SC-02, still open.
+    detonation_image: str = "ilip-detonation:local"
+
+    #: The Docker network the sandbox is attached to, and the only one. It is
+    #: `internal: true` in Compose, so a container on it has no default route:
+    #: not to the internet, not to the host, not to 169.254.169.254, and not to
+    #: the control plane. SPEC.md §12.1 makes this the security boundary rather
+    #: than a convenience.
+    detonation_network: str = "ilip_detonation"
+
+    #: Where per-job directories are made. Two views of one place: the first is
+    #: this process's path, the second is the host path the Docker daemon needs
+    #: for `--mount source=`. They differ whenever the supervisor is itself
+    #: containerised, which in Stage 1 is always.
+    supervisor_job_root: Path = Path("/var/lib/ilip/jobs")
+    supervisor_job_root_host: Path | None = None
+
+    #: SR-DET-07. The wall clock enforced from *outside* the sandbox. Longer
+    #: than the sandbox's own page timeout on purpose: the inner one is the
+    #: sandbox trying to finish tidily, this one is the kill that does not
+    #: depend on the sandbox agreeing.
+    detonation_timeout_seconds: float = Field(default=180.0, gt=0, le=1800)
+
+    #: SR-DET-06. Per detonation, enforced by the kernel's cgroup rather than by
+    #: anything the sandbox can influence.
+    detonation_memory: str = "1g"
+    detonation_cpus: str = "1.0"
+    detonation_pids_limit: int = Field(default=256, ge=16, le=8192)
+    #: SR-DET-08. The sandbox's writable space, size-limited and noexec.
+    detonation_tmpfs_size: str = "256m"
+
+    #: SR-DET-10. `None` uses the daemon's default seccomp profile, which the
+    #: requirement names as the minimum acceptable. A path here ships a
+    #: tightened profile once one has been validated against Chromium.
+    detonation_seccomp_profile: str | None = None
+
+    #: SR-DET-14, and the reason it is a string rather than a boolean. A
+    #: deployment that requires gVisor and gets runc must have its jobs
+    #: *rejected*, not quietly downgraded, so this is compared against the class
+    #: the run actually received.
+    min_isolation_class: str = "standard-hardened"
+
+    #: How the sandbox reaches the gateway. The only route out of the detonation
+    #: network, and it is authenticated per job.
+    detonation_egress_proxy_url: str | None = None
+
+    #: The authoritative concurrency cap (SPEC.md §4, Q-1). Each detonation is a
+    #: container holding a memory and CPU reservation, so an unbounded pool does
+    #: not degrade — it exhausts the host and takes the control plane sharing it
+    #: down too. Intake's `queue_max_depth` is the early refusal in front of
+    #: this; this is the limit that actually binds.
+    detonation_concurrency: int = Field(default=2, ge=1, le=64)
+
     # ---- Audit --------------------------------------------------------------------
     #: SR-AUD-04. The documented default is 365 days (SPEC.md §10). The floor is
     #: 1 day rather than 0 because a zero-day retention is a disabled audit log
@@ -437,7 +492,34 @@ class Settings(BaseSettings):
                 raise ValueError(f"ILIP_EGRESS_ALLOWED_PORTS: not a port: {item}")
         return self
 
+    @model_validator(mode="after")
+    def _validate_isolation_policy(self) -> Settings:
+        """Refuse an unrecognised `min_isolation_class` at boot — SR-DET-14.
+
+        A misspelt class must not be treated as "no minimum". The knob exists so
+        that a high-assurance deployment fails closed, and a typo that quietly
+        disables it would defeat the one requirement it is here to satisfy.
+        """
+        from ilip.supervisor.isolation import IsolationClass
+
+        valid = {member.value for member in IsolationClass}
+        if self.min_isolation_class not in valid:
+            raise ValueError(
+                f"ILIP_MIN_ISOLATION_CLASS: unknown class {self.min_isolation_class!r}; "
+                f"expected one of {sorted(valid)}"
+            )
+        return self
+
     # ---- Derived views ------------------------------------------------------------
+
+    @property
+    def resolved_job_root_host(self) -> Path:
+        """The job root as the Docker daemon sees it.
+
+        Falls back to this process's own path, which is correct exactly when the
+        supervisor runs on the host rather than in a container.
+        """
+        return self.supervisor_job_root_host or self.supervisor_job_root
 
     @property
     def resolved_log_format(self) -> LogFormat:

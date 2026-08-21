@@ -59,7 +59,23 @@ ignore = [
 # corpus, never a bind address. S311 fires on `random`, which is exactly what a
 # *seeded, reproducible* test corpus needs; a corpus built from `secrets` would
 # be a different corpus on every run.
-"tests/**" = ["S104", "S105", "S106", "S108", "S311", "S603", "S607", "S608", "SLF001"]
+# ASYNC221/ASYNC240 fire on `subprocess.run` and `Path.iterdir` inside `async
+# def` tests. Both are correct rules for application code and wrong here: an
+# async test body is not serving anything, and rewriting these as thread
+# executors would add machinery that obscures what is being asserted.
+"tests/**" = [
+    "ASYNC221",
+    "ASYNC240",
+    "S104",
+    "S105",
+    "S106",
+    "S108",
+    "S311",
+    "S603",
+    "S607",
+    "S608",
+    "SLF001",
+]
 # The supply-chain scripts are CLIs; printing is their output channel.
 "scripts/**" = ["T20"]
 # The test-only fixture services are deliberately dependency-free stdlib
@@ -93,6 +109,15 @@ show_error_codes = true
 # Third-party packages without bundled stubs.
 [[tool.mypy.overrides]]
 module = ["asyncpg.*", "redis.*"]
+ignore_missing_imports = true
+
+# Playwright is installed *only* in the detonation image, never in the API or
+# supervisor images — SR-SUP-10 keeps the supervisor's dependency inventory free
+# of anything that parses a page. `ilip.detonation.agent` imports it inside the
+# function that uses it for the same reason, so the module stays importable (and
+# unit-testable) everywhere else.
+[[tool.mypy.overrides]]
+module = ["playwright.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

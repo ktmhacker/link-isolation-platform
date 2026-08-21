@@ -1,6 +1,6 @@
 # MILESTONES.md — ILIP Build Plan
 
-**Status:** Approved. **M1, M2, M3 and M4 complete**; M5 not started.
+**Status:** Approved. **M1, M2, M3, M4 and M5 complete**; M6 not started.
 **Companion to:** [SPEC.md](./SPEC.md) (this is the expanded form of SPEC.md §13)
 **Version:** 0.1.0
 **Date:** 2026-08-12
@@ -137,6 +137,47 @@ Phase overview:
 - Setting `min_isolation_class: gvisor` on a runc-only host rejects jobs with a clear error rather than silently downgrading.
 
 **Requirements covered:** SR-DET-01…16, SR-SUP-01…11
+
+**Delivered, with four things stated rather than hidden:**
+
+1. **Chromium's own sandbox is off.** SR-DET-04 requires every Linux capability
+   dropped and none added back. Chromium's zygote sandbox needs `CLONE_NEWUSER`,
+   which the default seccomp profile blocks and which would otherwise want
+   `SYS_ADMIN` handed back. Re-arming the browser's internal sandbox by weakening
+   the container's is the wrong trade, so the container *is* the sandbox: no
+   capabilities, read-only rootfs, non-root, seccomp filtering, no route to
+   anything that matters. One layer where a reader might expect two.
+
+2. **The supervisor holds the Docker socket.** SR-DET-11 forbids it in the
+   *detonation* container, where it is absent and asserted absent from inside.
+   The supervisor needs it because in Compose there is no other way to launch a
+   sibling container. The socket is root-equivalent on the host, so SUP-1 is a
+   control-plane component holding a host-level credential. Stage 2 replaces it
+   with a namespaced Kubernetes API client.
+
+3. **The courier channel is a host bind mount**, which is the one deliberate
+   exception to SR-DET-08's "no host path". SPEC.md §3.2 replaces the network
+   path with a shared directory, so a shared directory there must be. It is
+   per-job, never reused, removed in a `finally`, mounted `noexec,nosuid,nodev`,
+   and size-checked before a byte is read. The sandbox's *general* writable
+   space — which is what SR-DET-08 is about — is a size-limited tmpfs.
+   Consequence worth knowing: the daemon must share the host's filesystem, so
+   the acceptance suite skips with a clear message under Docker Desktop, whose
+   daemon runs in a VM.
+
+4. **The sandbox image's one dependency is not hash-pinned.** `playwright` is
+   installed by exact version in `detonation.Dockerfile` rather than from the
+   hash-pinned `requirements/base.txt`, because that file is the *control
+   plane's* and Playwright is deliberately absent from it. Closing this properly
+   means a second hash-pinned requirements file for the sandbox. It is a real
+   inconsistency with SR-SC-01, recorded rather than papered over.
+
+**Not in M5, by scope:** the artifact upload and the evidence-bundle DB write are
+M6's, where the evidence tables are defined. The supervisor ends at a validated,
+bound `DetonationRecord` handed to an `EvidenceSink`. The seam is deliberate —
+everything hostile has been through the strict parser by the time the sink is
+called, so M6 wires MinIO and Postgres to an input that is already trustworthy.
+SR-DET-16 (dedicated tainted node pool) is Stage 2 and is untouched here.
 
 ---
 

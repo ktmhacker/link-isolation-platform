@@ -50,6 +50,7 @@ past when a check could not be completed.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import datetime as dt
 import ipaddress
@@ -174,6 +175,9 @@ class _Refusal(Exception):
     status: int
     reason: str
     phrase: str = "Forbidden"
+    #: Headers the refusal itself requires. Only the 407 challenge uses this,
+    #: and it must: `Proxy-Authenticate` is what makes a challenge a challenge.
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(slots=True)
@@ -353,14 +357,44 @@ class EgressGateway:
         if presented is None:
             proxy_auth = head.get("proxy-authorization") or ""
             scheme, _, value = proxy_auth.partition(" ")
-            if scheme.lower() == "bearer":
+            scheme = scheme.lower()
+            if scheme == "bearer":
                 presented = value.strip()
+            elif scheme == "basic":
+                # Chromium speaks only Basic to a proxy, and from M5 the
+                # sandbox *is* Chromium: neither a custom header nor a Bearer
+                # scheme survives Playwright's proxy configuration, and the
+                # CONNECT that carries it is issued by the browser rather than
+                # by our code. The token is the password; the username is
+                # ignored, because the token already names the job and a second
+                # opinion about which job this is could only ever disagree.
+                presented = _basic_password(value.strip())
         try:
             return verify_token(presented, secret=self._config.token_secret)
         except EgressTokenError as exc:
             # The reason goes to the log; the caller gets one undifferentiated
-            # 403. See `TokenRejection`.
+            # refusal. See `TokenRejection`.
             _log.info("egress_token_rejected", rejection=exc.rejection.value)
+            if presented is None:
+                # **No credential offered at all gets a challenge, not a
+                # rejection.** A browser never volunteers `Proxy-Authorization`;
+                # it sends the request bare and attaches credentials only after
+                # a 407 naming a scheme it understands. Answering 403 here means
+                # Chromium never retries, so a correctly configured proxy
+                # password is never sent and every detonation comes back as a
+                # forbidden page that reads like a policy decision. RFC 9110
+                # §11.7.1 requires `Proxy-Authenticate` on a 407, and the
+                # browser requires it in practice.
+                raise _Refusal(
+                    407,
+                    "proxy_authentication_required",
+                    "Proxy Authentication Required",
+                    headers=(("proxy-authenticate", 'Basic realm="ilip-egress"'),),
+                ) from exc
+            # A credential was offered and was wrong. 403 rather than a second
+            # challenge: re-challenging a client that has already answered
+            # invites a retry loop, and a per-job token is not something anyone
+            # is going to type more carefully the second time.
             raise _Refusal(403, "token_rejected") from exc
 
     def _job_state(self, token: EgressToken) -> _JobState:
@@ -840,13 +874,9 @@ class EgressGateway:
 
     async def _refuse(self, writer: asyncio.StreamWriter, refusal: _Refusal) -> None:
         body = f'{{"error":{{"code":"{refusal.reason}"}}}}'.encode()
-        await self._write(
-            writer,
-            refusal.status,
-            refusal.phrase,
-            body,
-            extra={_DECISION_HEADER: "deny", _REASON_HEADER: refusal.reason},
-        )
+        extra = {_DECISION_HEADER: "deny", _REASON_HEADER: refusal.reason}
+        extra.update(dict(refusal.headers))
+        await self._write(writer, refusal.status, refusal.phrase, body, extra=extra)
 
     @staticmethod
     async def _write(
@@ -924,6 +954,21 @@ class EgressGateway:
 
 
 # -- helpers -----------------------------------------------------------------
+
+
+def _basic_password(encoded: str) -> str | None:
+    """The password half of a Basic credential, or ``None`` if it is malformed.
+
+    Never raises: a broken credential is an authorisation failure, and letting a
+    padding error out of here would turn it into a 500 that says the gateway
+    crashed rather than a 403 that says the caller was refused.
+    """
+    try:
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8", "strict")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    _, separator, password = decoded.partition(":")
+    return password if separator else None
 
 
 def _split_authority(authority: str, *, default_port: int) -> tuple[str, int]:

@@ -127,6 +127,15 @@ compose-up: ## Bring the Stage-1 stack up
 	@test -f .env || { echo "no .env — run 'make dev-env' first"; exit 1; }
 	$(COMPOSE) --env-file .env up -d --build --wait
 
+.PHONY: build-detonation
+build-detonation: ## Build the sandbox image the supervisor launches (M5)
+	@test -f .env || { echo "no .env — run 'make dev-env' first"; exit 1; }
+	@# In the `build-only` profile, so `up` never starts it: every detonation
+	@# container is created by the supervisor, one per job, and destroyed after.
+	@# It still has to exist before a job arrives, hence a target of its own.
+	$(COMPOSE) --env-file .env --profile build-only build detonation-image
+	@mkdir -p "$${COMPOSE_JOB_ROOT_HOST:-/tmp/ilip-jobs}"
+
 .PHONY: compose-down
 compose-down: ## Tear the stack down, including volumes
 	-$(COMPOSE) --env-file .env down -v --remove-orphans
@@ -166,6 +175,7 @@ test-integration: ## Compose-backed end-to-end tests
 	  exit 1; }
 	@$(MAKE) --no-print-directory dev-env || true
 	$(MAKE) compose-up
+	$(MAKE) build-detonation
 	$(MAKE) migrate
 	-$(PYTEST) -m integration -v
 	@status=$$?; $(MAKE) compose-down; exit $$status

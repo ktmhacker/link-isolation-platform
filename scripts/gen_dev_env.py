@@ -60,6 +60,12 @@ def main() -> int:
         # iptables — the application-layer policy is unchanged, and it becomes a
         # decision the operator made rather than a silent downgrade.
         "EGRESS_FIREWALL_MODE=enforce",
+        # M5. Where per-job directories live *on the host*. It has to be a host
+        # path because the Docker daemon interprets `--mount source=` on the
+        # host, and the supervisor is itself a container — see
+        # ilip.supervisor.jobdir on why one directory needs two names. Not
+        # ILIP_-prefixed: it is a Compose knob, and Settings uses extra='forbid'.
+        "COMPOSE_JOB_ROOT_HOST=/tmp/ilip-jobs",
         "",
         "# --- Application settings (ILIP_ prefix) ---",
         "ILIP_ENVIRONMENT=dev",

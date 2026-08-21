@@ -100,10 +100,30 @@ class TestAGatewayWithNoSigningKey:
 
 
 class TestTheGatewayCannotBeTalkedPastWithoutAToken:
-    async def test_no_token_is_a_refusal(self, harness: Harness) -> None:
+    async def test_no_token_is_challenged_not_silently_refused(self, harness: Harness) -> None:
+        """**407, not 403** — and the distinction is functional, not cosmetic.
+
+        SR-EGW-11 requires the gateway to fail closed, and it still does: no
+        connection is attempted (asserted below). But a browser never volunteers
+        `Proxy-Authorization`; it sends the request bare and attaches credentials
+        only after a 407 naming a scheme it understands. Answering 403 to a bare
+        request means Chromium never retries, so a correctly configured proxy
+        password is never sent at all — which is how M5's first real detonations
+        came back as forbidden pages that looked like policy decisions.
+
+        Fail-closed means "nothing gets out without a valid token". It does not
+        mean "refuse in a way no client can recover from".
+        """
         response = await harness.get(token=None)
-        assert status_of(response) == 403
-        assert header_of(response, REASON_HEADER) == "token_rejected"
+        assert status_of(response) == 407
+        assert header_of(response, REASON_HEADER) == "proxy_authentication_required"
+        # RFC 9110 §11.7.1: a 407 without this header is not a challenge.
+        assert "basic" in (header_of(response, "proxy-authenticate") or "").lower()
+
+    async def test_the_challenge_still_connects_to_nothing(self, harness: Harness) -> None:
+        """The half that SR-EGW-11 actually cares about."""
+        await harness.get(token=None)
+        assert harness.connects == []
 
     @pytest.mark.parametrize(
         "presented",

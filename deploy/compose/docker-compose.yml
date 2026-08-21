@@ -149,6 +149,81 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # --- M5: the supervisor, and the sandbox image it launches ----------------
+
+  # SUP-1. On `control` and nowhere else: SPEC.md §12.1 is explicit that the
+  # supervisor shares a *volume* with detonation containers, not a network. It
+  # has no interface on `detonation`, so there is no socket between the two
+  # zones for a compromised sandbox to find — the whole point of §3.2.
+  supervisor:
+    build:
+      context: ../..
+      dockerfile: deploy/images/supervisor.Dockerfile
+      args:
+        ILIP_BUILD_SHA: ${ILIP_BUILD_SHA:-unknown}
+        ILIP_BUILD_TIME: ${ILIP_BUILD_TIME:-unknown}
+    environment:
+      ILIP_ENVIRONMENT: ${ILIP_ENVIRONMENT:-dev}
+      ILIP_LOG_FORMAT: ${ILIP_LOG_FORMAT:-json}
+      ILIP_LOG_LEVEL: ${ILIP_LOG_LEVEL:-INFO}
+      ILIP_SERVICE_NAME: ilip-supervisor
+      ILIP_POSTGRES_DSN: postgresql://ilip_app:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      ILIP_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      ILIP_OBJECTSTORE_ENDPOINT: http://minio:9000
+      ILIP_OBJECTSTORE_ACCESS_KEY: ${MINIO_ROOT_USER}
+      ILIP_OBJECTSTORE_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      # SR-SUP-01: the supervisor is the only component on the detonation path
+      # holding this. It mints a per-job token from it and writes that token
+      # into the job file; the signing key itself never enters the sandbox.
+      ILIP_EGRESS_TOKEN_SECRET: ${EGRESS_TOKEN_SECRET:?set by make dev-env}
+      ILIP_DETONATION_IMAGE: ${ILIP_DETONATION_IMAGE:-ilip-detonation:local}
+      ILIP_DETONATION_NETWORK: ${COMPOSE_PROJECT_NAME:-ilip}_detonation
+      # The sandbox's only route out. Basic-authenticated per job; see
+      # `_basic_password` in ilip.egress.proxy for why Basic and not Bearer.
+      ILIP_DETONATION_EGRESS_PROXY_URL: http://172.28.240.10:8888
+      # The same directory under two names. The daemon interprets
+      # `--mount source=` on the *host*, while this process reads and writes
+      # through its own mount namespace — see ilip.supervisor.jobdir.
+      ILIP_SUPERVISOR_JOB_ROOT: /var/lib/ilip/jobs
+      ILIP_SUPERVISOR_JOB_ROOT_HOST: ${COMPOSE_JOB_ROOT_HOST:-/tmp/ilip-jobs}
+      ILIP_MIN_ISOLATION_CLASS: ${ILIP_MIN_ISOLATION_CLASS:-standard-hardened}
+      ILIP_DETONATION_CONCURRENCY: ${ILIP_DETONATION_CONCURRENCY:-2}
+      ILIP_DETONATION_TIMEOUT_SECONDS: ${ILIP_DETONATION_TIMEOUT_SECONDS:-180}
+    volumes:
+      # Root-equivalent on the host, and the deliberate cost of Stage 1: in
+      # Compose there is no other way to launch a sibling container. SR-DET-11
+      # forbids this in the *detonation* container, where it is absent. Stage 2
+      # replaces it with a namespaced Kubernetes role. Recorded as a known
+      # limitation in MILESTONES.md rather than left to be discovered here.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The courier channel. Bind-mounted from the host so that the path the
+      # supervisor writes and the path the daemon mounts into the sandbox are
+      # the same directory.
+      - ${COMPOSE_JOB_ROOT_HOST:-/tmp/ilip-jobs}:/var/lib/ilip/jobs
+    depends_on:
+      redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      egress-gateway: {condition: service_healthy}
+    networks: [control]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # DET-1's image. Never started by Compose — every detonation container is
+  # created by the supervisor, one per job, and destroyed after. This entry
+  # exists so `docker compose build` produces the image the supervisor launches;
+  # the profile keeps `up` from starting it.
+  detonation-image:
+    profiles: [build-only]
+    image: ${ILIP_DETONATION_IMAGE:-ilip-detonation:local}
+    build:
+      context: ../..
+      dockerfile: deploy/images/detonation.Dockerfile
+      args:
+        ILIP_BUILD_SHA: ${ILIP_BUILD_SHA:-unknown}
+        ILIP_BUILD_TIME: ${ILIP_BUILD_TIME:-unknown}
+    command: ["true"]
+
   # --- M4: the egress gateway and the test-only targets it fetches ----------
 
   egress-gateway:

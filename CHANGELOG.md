@@ -7,6 +7,135 @@ Entries are appended at the end of every session and at every milestone completi
 
 ---
 
+## 2026-08-21 — M5: the hardened detonation sandbox and the supervisor contract
+
+**Milestone 5 is complete.** Delivers SR-DET-01…15 and SR-SUP-01…11: a one-shot detonation
+container holding no secrets and no route to the control plane, and the supervisor/courier
+that is the only thing between that container's output and the platform. M4 built the
+boundary; this is the thing the boundary was built around.
+
+**The whole channel is two files, so the parser is the control.** SPEC.md §3.2 removes the
+network path deliberately, which leaves a job descriptor written inward and a result read
+outward. Everything an attacker in the sandbox can say to the control plane, they say
+through `ilip.detonation.contract` — so it is written as if it were the only control,
+because for that direction it is. Hand-written validation rather than Pydantic, and not for
+speed: Pydantic's job is to be accommodating, and here every accommodation is a hole. `"5"`
+must not become `5`, an unknown field is a refusal rather than a warning, and every refusal
+carries a machine-readable reason because SR-SUP-11 turns it into a security alert rather
+than a log line.
+
+**SR-SUP-08 is satisfied by construction, not by a check.** The requirement says the
+supervisor must bind results to the job it launched and *ignore* identity fields in the
+result. Ignoring is the weaker reading. `ValidatedResult` has no `submission_id`, no
+`trace_id`, no `tenant_id` — a result carrying one is refused as an unknown field, and a
+forged submission id cannot be expressed at all. There is no comparison a later refactor
+could drop, because there is nothing to compare: the record's ids come from the descriptor
+the supervisor itself wrote.
+
+**Path confinement is a file descriptor, not a string.** The job root is opened once as a
+directory fd and every read is `openat(dirfd, name, O_NOFOLLOW|O_NONBLOCK)`. The name is a
+single path component, so there is nothing for `..` to traverse *through*; `O_NOFOLLOW`
+makes the kernel refuse a symlink atomically, so swapping a file for a link after a check
+gains nothing; and resolving against a descriptor means replacing the job directory itself
+does not move the target. `realpath` appears nowhere — it answers a question about a moment
+that has already passed.
+
+**Five defects, four of which were hangs or crash-loops.** Worth naming because each was
+found by something other than a passing test, and three were invisible to the unit suite.
+
+`O_NONBLOCK` is load-bearing and was found by a test hanging. Opening a FIFO read-only
+*blocks until a writer appears*, so a named pipe in the out directory would have hung the
+supervisor before the `S_ISREG` check could reject it, for as long as the sandbox cared to
+leave it there.
+
+`asyncio` treats a subprocess as finished only once it has exited **and** every pipe has
+reached EOF — so killing `docker wait` while a grandchild still holds its stdout leaves the
+`await` pending for the grandchild's lifetime. That turns SR-DET-07's hard kill into a
+suggestion. The CLI now runs in its own process group, the group is killed, and the wait is
+bounded.
+
+The supervisor crash-looped against a perfectly healthy Redis. A blocking `XREADGROUP` asks
+the server to hold the connection and send nothing until it has news; the client's socket
+timeout came from `ILIP_REDIS_TIMEOUT_SECONDS`, short *on purpose* because an abuse control
+that cannot reach Redis must fail fast. Block 2000 ms, socket deadline 2.0 s — not a race
+usually lost but one that can never be won, on every idle poll. Both numbers look reasonable
+in isolation, live in different modules, and only interact when the queue is *empty*, which
+is the state no test with a job in it ever reaches.
+
+`Path.mkdir(mode=...)` is masked by the process umask. Under the umask this was first run
+with — `0007` — the input directory asked to be `0o755` was created `0o750`, "other" lost
+traverse, and the sandbox could not enter `/job` to read its own descriptor. Correct from
+outside the container, `PermissionError` inside, and whether it happens at all is decided by
+something not in the repository. `chmod` after `mkdir`; the modes are now pinned under a
+deliberately hostile umask, because asserting them under the ambient one would pass for the
+same reason the bug did.
+
+**A proxy that wants credentials must challenge, not refuse.** The first real detonations
+came back as forbidden pages that read like policy decisions. A browser never volunteers
+`Proxy-Authorization`; it sends the request bare and attaches credentials only after a **407
+Proxy Authentication Required** naming a scheme it understands. The gateway answered 403, so
+Chromium never retried and a correctly configured proxy password was never sent. Fail-closed
+means "nothing gets out without a valid token" — it does not mean "refuse in a way no client
+can recover from". A bare request is now challenged; a *wrong* credential still gets 403,
+because re-challenging a client that has already answered invites a retry loop.
+
+That failure also exposed a weak test: `test_a_benign_page_produces_a_validated_bound_record`
+asserted only that the agent finished its pass, which a sandbox reports just as cheerfully
+after navigating to a 403. It now asserts the evidence a successful load actually produces —
+a 200 at the end of the chain, and a DOM snapshot among the artifacts.
+
+**Chromium's own sandbox is off, and that is the honest trade.** SR-DET-04 requires every
+capability dropped and none added; Chromium's zygote needs `CLONE_NEWUSER`, which the default
+seccomp profile blocks. Rather than re-arm the browser's sandbox by weakening the
+container's, the container *is* the sandbox — and the acceptance suite proves it from the
+inside: `CapEff` and the bounding set both zero, `NoNewPrivs` 1, `Seccomp` 2, uid 10001,
+every rootfs write refused, `/tmp` writable but `noexec`, and no route to Postgres, Redis,
+MinIO, the API, or any metadata address.
+
+**Verified**
+
+- `make test` — 1685 passed, 12 skipped, 1 xfailed (138 deselected)
+- `make test-integration` from a clean `down -v` — 138 passed, 0 failed, 0 skipped, in 136s
+
+**Added**
+
+- `src/ilip/detonation/contract.py` — the job descriptor and the strict result schema
+- `src/ilip/detonation/caps.py` — the caps profile (SR-DET-09), named on the queue and
+  numbered here, so a job cannot widen its own limits
+- `src/ilip/detonation/agent.py`, `__main__.py` — the in-sandbox agent
+- `src/ilip/supervisor/collector.py` — `openat`-based confinement, caps before reading,
+  UUIDv4 artifact keys (SR-SUP-04…07)
+- `src/ilip/supervisor/runner.py` — the launch flags as data, and the external kill
+- `src/ilip/supervisor/service.py` — lease → materialise → launch → collect → bind
+- `src/ilip/supervisor/isolation.py` — class detection and the fail-closed minimum
+- `src/ilip/supervisor/jobdir.py`, `alerts.py`, `__main__.py`
+- `deploy/images/detonation.Dockerfile`, `supervisor.Dockerfile`
+- `tests/unit/detonation/`, `tests/unit/supervisor/` — the schema corpus, the symlink and
+  traversal corpus, the caps, the isolation policy, the external timeout, and the two
+  environment-dependent defects above
+- `tests/security/test_sr_det_container_hardening.py` — the flags, on default specs
+- `tests/security/test_sr_sup_09_10_deserialisation.py` — an AST rule, not a grep
+- `tests/integration/test_m5_detonation.py` — the escape surface, from inside
+
+**Updated**
+
+- `src/ilip/egress/proxy.py` — Basic proxy authentication, and a 407 challenge when no
+  credential is offered
+- `src/ilip/intake/redis_backend.py` — `RedisStreamConsumer`, acknowledging after the work
+  rather than at lease time, and `lease_socket_timeout` so a blocking read cannot be given a
+  deadline shorter than its own block
+- `src/ilip/core/config.py` — the detonation and supervisor settings, and a boot-time
+  refusal of an unrecognised `min_isolation_class`
+- `deploy/compose/docker-compose.yml` — the supervisor on `control` only, and the sandbox
+  image in a `build-only` profile
+- `deploy/fixtures/fixture_site.py` — `/set-state`, `/read-state`, `/hang`
+- `tests/unit/egress/test_sr_egw_11_fail_closed.py` — the challenge replaces the bare refusal
+- `Makefile` — `make build-detonation`
+- `pyproject.toml`, `.env.example`, `scripts/gen_dev_env.py`, `README.md`, `MILESTONES.md`,
+  `CHANGELOG.md`
+
+---
+
 ## 2026-08-20 — M4 follow-up: two logic errors in the gateway's own code
 
 Two defects found by probing the M4 code rather than by a failing test. Both sit in M4's own surface,

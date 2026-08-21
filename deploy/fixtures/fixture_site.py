@@ -106,6 +106,44 @@ class Handler(BaseHTTPRequestHandler):
             self._send(
                 200, payload, {"Content-Type": "text/html", "Content-Encoding": "deflate"}
             )
+        elif path == "/set-state":
+            # SR-DET-12. Plants both a cookie and a localStorage entry, so the
+            # next detonation's failure to see them proves a fresh *profile*
+            # rather than merely a fresh cookie jar.
+            self._send(
+                200,
+                b"<html><body>planted"
+                b"<script>localStorage.setItem('ilip','planted')</script>"
+                b"</body></html>",
+                {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Set-Cookie": "ilip_state=planted; Path=/",
+                },
+            )
+        elif path == "/read-state":
+            # Reports what the browser brought with it. The cookie is read
+            # server-side and the localStorage entry client-side, and both are
+            # written into the title where the detonation agent will capture it.
+            cookie = (
+                "yes" if "ilip_state=planted" in (self.headers.get("Cookie") or "") else "no"
+            )
+            body = (
+                b"<html><head><title>pending</title></head><body>"
+                b"<script>document.title='cookie=" + cookie.encode() + b" storage='"
+                b"+(localStorage.getItem('ilip')?'yes':'no')</script>"
+                b"</body></html>"
+            )
+            self._send(200, body, {"Content-Type": "text/html; charset=utf-8"})
+        elif path == "/hang":
+            # SR-DET-07's named case: a page that blocks its event loop forever.
+            # `while(true)` in the main script, so the renderer never yields —
+            # no navigation completes, no timeout inside the page fires, and
+            # nothing short of killing the container from outside ends it.
+            self._send(
+                200,
+                b"<html><body><script>while(true){}</script></body></html>",
+                {"Content-Type": "text/html; charset=utf-8"},
+            )
         elif path == "/healthz":
             self._send(200, b'{"status":"ok"}', {"Content-Type": "application/json"})
         else:
